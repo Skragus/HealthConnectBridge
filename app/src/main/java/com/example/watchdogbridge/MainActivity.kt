@@ -1,8 +1,12 @@
 package com.example.watchdogbridge
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +22,8 @@ import androidx.work.WorkManager
 import com.example.watchdogbridge.data.HealthConnectRepository
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.ui.theme.WatchdogBridgeTheme
+import com.example.watchdogbridge.update.UpdateInfo
+import com.example.watchdogbridge.update.UpdateManager
 import com.example.watchdogbridge.worker.WorkerUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -28,12 +34,27 @@ class MainActivity : ComponentActivity() {
     private val health by lazy { HealthConnectRepository(applicationContext) }
     private val prefs by lazy { PreferencesRepository(applicationContext) }
     private var status by mutableStateOf("Historical sync runs every 6 hours")
+    private var installedVersion by mutableStateOf("")
+    private var availableUpdate by mutableStateOf<UpdateInfo?>(null)
+    private var updateStatus by mutableStateOf("")
+    private var updateBusy by mutableStateOf(false)
     private val permissions = registerForActivityResult(PermissionController.createRequestPermissionResultContract()) {
         status = "Permission selection saved"
     }
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installedVersion = UpdateManager.installedVersionLabel(applicationContext)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        UpdateManager.storedUpdate(applicationContext)
+            ?.takeIf { UpdateManager.isUpdateAvailable(applicationContext, it) }
+            ?.let { availableUpdate = it; updateStatus = "Update available: ${it.versionName}" }
+        checkForUpdates(manual = false)
         setContent {
             var lookback by remember { mutableStateOf(prefs.getLookbackDays().toString()) }
             var key by remember { mutableStateOf(prefs.getApiKey()) }
@@ -72,8 +93,68 @@ class MainActivity : ComponentActivity() {
                                 enqueue(Data.Builder().putString("start_date", start).putString("end_date", end).build())
                             } catch (_: Exception) { status = "Enter a valid date range ending today or earlier" }
                         }) { Text("Sync Date Range") }
+                        HorizontalDivider()
+                        Text("App Updates", style = MaterialTheme.typography.titleMedium)
+                        Text("Installed: $installedVersion")
+                        availableUpdate?.let { info ->
+                            Text("Available: ${info.versionName} (${info.versionCode})")
+                            if (info.notes.isNotBlank()) Text(info.notes, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (updateStatus.isNotBlank()) Text(updateStatus)
+                        Button(onClick = { checkForUpdates(manual = true) }, enabled = !updateBusy) { Text("Check for Updates") }
+                        if (availableUpdate != null) {
+                            Button(onClick = { downloadAndInstallUpdate() }, enabled = !updateBusy) { Text("Download & Install Update") }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateBusy) return
+        updateBusy = true
+        if (manual) updateStatus = "Checking for updates…"
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { UpdateManager.checkAndStore(applicationContext, notifyIfNewer = true) }
+            }
+            updateBusy = false
+            result.onSuccess { info ->
+                if (info != null && UpdateManager.isUpdateAvailable(applicationContext, info)) {
+                    availableUpdate = info
+                    updateStatus = "Update available: ${info.versionName}"
+                } else {
+                    availableUpdate = null
+                    updateStatus = if (manual) "Up to date: ${UpdateManager.installedVersionLabel(applicationContext)}" else ""
+                }
+            }.onFailure { e ->
+                if (manual) updateStatus = "Update check failed: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+    }
+
+    private fun downloadAndInstallUpdate() {
+        val info = availableUpdate ?: return
+        if (updateBusy) return
+        updateBusy = true
+        updateStatus = "Downloading ${info.versionName}…"
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { UpdateManager.downloadAndVerify(applicationContext, info) }
+            }
+            updateBusy = false
+            result.onSuccess { file ->
+                if (!UpdateManager.canRequestPackageInstalls(applicationContext)) {
+                    updateStatus = "Allow installs from this app, then tap Download & Install again"
+                    UpdateManager.openInstallPermissionSettings(applicationContext)
+                } else if (UpdateManager.installApk(applicationContext, file)) {
+                    updateStatus = "Verified ${info.versionName} — installer opened; confirm to install"
+                } else {
+                    updateStatus = "Could not open Android's installer"
+                }
+            }.onFailure { e ->
+                updateStatus = "Update failed: ${e.message ?: e.javaClass.simpleName}"
             }
         }
     }
