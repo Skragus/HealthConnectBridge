@@ -9,6 +9,7 @@ import java.util.concurrent.TimeUnit
 
 object WorkerUtil {
     const val PERIODIC_NAME = "HealthConnectDailySync"
+    const val UPDATE_PERIODIC_NAME = "UpdateCheck"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduleMutex = Mutex()
     val retiredNames = listOf("HealthConnectIntradaySync")
@@ -16,6 +17,22 @@ object WorkerUtil {
 
     fun scheduleWorkers(context: Context) {
         scope.launch { reconcile(context.applicationContext) }
+    }
+
+    fun scheduleUpdateChecks(context: Context) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val request = PeriodicWorkRequestBuilder<UpdateCheckWorker>(12, TimeUnit.HOURS)
+                    .setConstraints(
+                        Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                    )
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+                    .build()
+                WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                    UPDATE_PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request
+                ).result.get()
+            }
+        }
     }
 
     suspend fun reconcile(context: Context) = scheduleMutex.withLock {

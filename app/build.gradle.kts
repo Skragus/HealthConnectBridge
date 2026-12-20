@@ -16,18 +16,50 @@ if (localPropertiesFile.exists()) {
     localProperties.load(FileInputStream(localPropertiesFile))
 }
 
+val versionProperties = Properties()
+rootProject.file("version.properties").takeIf { it.exists() }?.inputStream()?.use { versionProperties.load(it) }
+
+fun releaseSigningValue(name: String, envName: String): String? =
+    providers.gradleProperty(name).orNull
+        ?: localProperties.getProperty(name)?.replace("\"", "")?.trim()
+        ?: System.getenv(envName)?.trim()
+
+val signingStoreFileValue = releaseSigningValue("signingStoreFile", "HCB_SIGNING_STORE_FILE")
+val signingStorePasswordValue = releaseSigningValue("signingStorePassword", "HCB_SIGNING_STORE_PASSWORD")
+val signingKeyAliasValue = releaseSigningValue("signingKeyAlias", "HCB_SIGNING_KEY_ALIAS")
+val signingKeyPasswordValue = releaseSigningValue("signingKeyPassword", "HCB_SIGNING_KEY_PASSWORD")
+val hasReleaseSigning = !signingStoreFileValue.isNullOrBlank() &&
+    file(signingStoreFileValue).exists() &&
+    !signingStorePasswordValue.isNullOrBlank() &&
+    !signingKeyAliasValue.isNullOrBlank() &&
+    !signingKeyPasswordValue.isNullOrBlank()
+
 android {
     namespace = "com.example.healthconnectbridge"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = providers.gradleProperty("bridgeApplicationId").orElse("com.example.healthconnectbridge").get()
+        applicationId = providers.gradleProperty("bridgeApplicationId").orElse("com.example.watchdogbridge").get()
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0-historical"
+        versionCode = (providers.gradleProperty("versionCode").orNull
+            ?: versionProperties.getProperty("versionCode", "3")).toInt()
+        versionName = providers.gradleProperty("versionName").orNull
+            ?: versionProperties.getProperty("versionName", "3.0.0")
+        buildConfigField("String", "EXPECTED_SIGNER_SHA256", "\"9ce556dcb4be44470da0f5f6399c1d858e8ba1d4b4c690158efb381ef1471575\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(signingStoreFileValue!!)
+                storePassword = signingStorePasswordValue
+                keyAlias = signingKeyAliasValue
+                keyPassword = signingKeyPasswordValue
+            }
+        }
     }
 
     buildFeatures {
@@ -42,6 +74,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -51,7 +86,7 @@ android {
             dimension = "environment"
             applicationIdSuffix = ".staging"
             val key = localProperties.getProperty("apiKey")?.replace("\"", "") ?: ""
-            val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://health-ingest-api-production.up.railway.app/"
+            val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://kernel.skragus.me/"
             buildConfigField("String", "BASE_URL", "\"$url\"")
             buildConfigField("String", "API_KEY", "\"$key\"")
             buildConfigField("Boolean", "WORKER_PROOF_OF_LIFE_ENABLED", "true")
@@ -59,7 +94,7 @@ android {
         create("prod") {
             dimension = "environment"
             val key = localProperties.getProperty("apiKey")?.replace("\"", "") ?: ""
-            val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://health-ingest-api-production.up.railway.app/"
+            val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://kernel.skragus.me/"
             buildConfigField("String", "BASE_URL", "\"$url\"")
             buildConfigField("String", "API_KEY", "\"$key\"")
             buildConfigField("Boolean", "WORKER_PROOF_OF_LIFE_ENABLED", "false")
