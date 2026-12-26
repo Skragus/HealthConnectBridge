@@ -1,0 +1,84 @@
+# HealthConnectBridge 4.0.0 — hc/2 sync and remote-triggered sync
+
+Version 4.0.0 (`versionCode 5`). In-place signed update of `com.example.watchdogbridge`.
+
+## What changed
+
+- **hc/2 per-type transport.** When an hc/2 sync credential is entered in
+  Settings (`hc/2 sync credential`), the single serialized worker uploads
+  `POST /v2/ingest/health-connect` units per record type over the configured
+  bounded lookback (1–30 days, split into <=31-day windows):
+  - durable per-unit request ids and canonical JSON bodies persisted in Room
+    **before** the first send and replayed verbatim until a durable receipt;
+  - cheap unchanged confirmation (`confirm` window digest) when the last good
+    digest still matches; `409 reread_required` clears the baseline and does one
+    bounded full reread with a fresh request id;
+  - native identities, source revisions (`clientRecordVersion`,
+    `lastModifiedTime`), original units, precise instants, offsets and stage
+    order are preserved via the Health Connect library record serialization;
+  - empty, `permission_denied`, `partial`, `failed`, `history_limited`,
+    `unavailable` and unchanged reads are reported distinctly; a failed or
+    empty query is never turned into zero;
+  - scans over 1,000 records are paged with a stable scan id and every page
+    spooled before sending;
+  - per-type Health Connect Changes tokens are acquired before the bounded read,
+    deletable records are sent as explicit `{"delete": id}` records (spooled,
+    ID-only, only acknowledged after durable acceptance), and the opaque cursor
+    advances only after the window and delete batches are accepted or replayed;
+  - token expiry, revoked permissions and unsupported changes fall back to a
+    fresh bounded read with the gap reported; permanent gaps are not retried in
+    a loop.
+- **Sleep and steps evidence.** Complete authorized `SleepSessionRecord`
+  (bounds, notes, stage order including unknown codes) is transported; a
+  separate eligible Health Connect all-origin `StepsAggregate` is captured per
+  calendar day with its exact timezone-qualified window and observation time,
+  independently of unchanged interval digests. No new health permissions, GPS,
+  vendor collectors, notification rules or extra scheduled data syncs.
+- **Remote-triggered sync (device side).** A 15-minute WorkManager periodic
+  check (`RemoteSyncCheck`, network required) polls
+  `GET /v2/bridge/sync-requests/next` with the hc/2 credential. A claimed
+  request is handed to the **same serialized sync worker** (no new data sync,
+  no arbitrary commands or backfills). After the sync, the worker reports the
+  real outcome and Kernel receipt ids to
+  `POST /v2/bridge/sync-requests/{id}/result`; the ACK is persisted before
+  sending and retried until acknowledged. Manual **Sync History Now**, the
+  six-hour scheduled sync and pending ACK state are unchanged and independent.
+- **Legacy path preserved.** With no hc/2 credential configured, the app keeps
+  the existing `/v1/ingest/daily` snapshot upload unchanged (existing API key,
+  endpoint, `device_id`, preferences and Room ACK history). An authorization
+  rejection on hc/2 stops the run and is never silently downgraded to legacy.
+- **Room migration 1 → 2** is additive (`hc2_pending_unit`,
+  `hc2_window_state`, `hc2_change_token`, `hc2_pending_ack`); no destructive
+  fallback, existing `daily_sync_state` rows survive.
+
+## Setup after install
+
+1. Confirm the installed version shows `4.0.0 (5)` in Settings → App Updates.
+2. In Settings, enter the hc/2 sync credential issued by Kernel into
+   **hc/2 sync credential** and tap **Save Settings**. Leave **API key** as-is.
+3. Tap **Sync History Now** once to bootstrap. The scheduled six-hour sync and
+   remote check then run on their own.
+
+## Remote-sync wake latency and limits
+
+The remote check is WorkManager periodic work with a 15-minute minimum. Android
+Doze/App Standby may defer it to maintenance windows (minutes to hours; no
+battery-optimisation exemption is requested) and network loss defers it until
+connectivity returns. Requests expire (default 6 hours) rather than queue
+forever. Manual fallback: open the app and tap **Sync History Now**. Nothing
+promises an instantaneous wake and no inbound listener exists.
+
+## Rollback
+
+Forward fix only: publish a higher `versionCode` signed with the same
+certificate. Never uninstall, clear data or replace the signing key; the
+kept **API key** and blank **hc/2 sync credential** restore the legacy path
+without losing identity or preferences.
+
+## Tests
+
+`./gradlew --no-daemon testProdDebugUnitTest` (25 tests): hc/2 canonical JSON
+vector and sleep fixture digest, per-type complete/unchanged/reread/paged/
+partial/permission/auth-rejection/deletes/aggregate engine cases, Room 1→2
+migration with retained legacy ACK row, WorkManager schedule and remote-sync
+dedupe, existing pagination and update-manifest checks.

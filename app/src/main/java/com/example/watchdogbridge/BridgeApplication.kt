@@ -12,6 +12,7 @@ class BridgeApplication : Application() {
         NotificationUtil.createNotificationChannel(this)
         NotificationUtil.createUpdateChannel(this)
         WorkerUtil.scheduleWorkers(this)
+        WorkerUtil.scheduleRemoteChecks(this)
         WorkerUtil.scheduleUpdateChecks(this)
     }
 }

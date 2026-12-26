@@ -33,4 +33,25 @@ class ScheduleMigrationTest {
         val active = manager.getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get().filter { !it.state.isFinished }
         assertEquals(1, active.size)
     }
+
+    @Test fun remoteCheckAndRemoteSyncSchedulingDeduplicates() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val manager = WorkManager.getInstance(context)
+        WorkerUtil.scheduleRemoteChecks(context)
+        WorkerUtil.scheduleRemoteChecks(context)
+        Thread.sleep(300)
+        val checks = manager.getWorkInfosForUniqueWork(WorkerUtil.REMOTE_CHECK_NAME).get().filter { !it.state.isFinished }
+        assertEquals(1, checks.size)
+        // The six-hour data sync stays independent of remote checks.
+        WorkerUtil.reconcile(context)
+        val periodic = manager.getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get().filter { !it.state.isFinished }
+        assertEquals(1, periodic.size)
+        val first = WorkerUtil.enqueueRemote(context, "request-1", "claim-a")
+        val second = WorkerUtil.enqueueRemote(context, "request-1", "claim-a")
+        assertEquals(first, second)
+        val remote = manager.getWorkInfosByTag("remote_sync").get().filter { !it.state.isFinished }
+        assertEquals(1, remote.size)
+        assertEquals(first, remote.single().id)
+    }
 }

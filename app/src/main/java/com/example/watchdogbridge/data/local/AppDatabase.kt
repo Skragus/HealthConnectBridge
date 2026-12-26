@@ -4,14 +4,60 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [DailySyncState::class], version = 1, exportSchema = false)
+@Database(
+    entities = [
+        DailySyncState::class,
+        Hc2PendingUnit::class,
+        Hc2WindowState::class,
+        Hc2ChangeToken::class,
+        Hc2PendingAck::class,
+    ],
+    version = 2,
+    exportSchema = false,
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dailySyncStateDao(): DailySyncStateDao
+    abstract fun hc2Dao(): Hc2Dao
 
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        /** Non-destructive upgrade: existing legacy ACK history and prefs stay intact. */
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_pending_unit` (" +
+                        "`requestId` TEXT NOT NULL, `type` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`windowKey` TEXT NOT NULL, `bodyJson` TEXT NOT NULL, " +
+                        "`recordCount` INTEGER NOT NULL, `scan` TEXT, `pageNo` INTEGER, " +
+                        "`pageTotal` INTEGER, `createdAt` INTEGER NOT NULL, " +
+                        "`attempts` INTEGER NOT NULL, `lastError` TEXT, PRIMARY KEY(`requestId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_window_state` (" +
+                        "`key` TEXT NOT NULL, `type` TEXT NOT NULL, `startIso` TEXT NOT NULL, " +
+                        "`endIso` TEXT NOT NULL, `lastGoodDigest` TEXT, `lastGoodAt` INTEGER, " +
+                        "`lastState` TEXT, `lastAttemptAt` INTEGER NOT NULL, " +
+                        "`failureCount` INTEGER NOT NULL, `nextAttemptAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`key`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_change_token` (" +
+                        "`type` TEXT NOT NULL, `token` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`type`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_pending_ack` (" +
+                        "`requestId` TEXT NOT NULL, `claimToken` TEXT NOT NULL, " +
+                        "`bodyJson` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "`attempts` INTEGER NOT NULL, PRIMARY KEY(`requestId`))"
+                )
+            }
+        }
 
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -19,10 +65,16 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "watchdog_bridge_db"
-                ).build()
+                ).addMigrations(MIGRATION_1_2).build()
                 INSTANCE = instance
                 instance
             }
         }
+
+        /** Test hook: an isolated in-memory database without destructive fallback. */
+        fun testInstance(context: Context): AppDatabase =
+            Room.inMemoryDatabaseBuilder(context.applicationContext, AppDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
     }
 }

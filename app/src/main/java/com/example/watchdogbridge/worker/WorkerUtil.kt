@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 object WorkerUtil {
     const val PERIODIC_NAME = "HealthConnectDailySync"
     const val UPDATE_PERIODIC_NAME = "UpdateCheck"
+    const val REMOTE_CHECK_NAME = "RemoteSyncCheck"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduleMutex = Mutex()
     val retiredNames = listOf("HealthConnectIntradaySync")
@@ -51,6 +52,43 @@ object WorkerUtil {
             manager.enqueueUniquePeriodicWork(PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request).result.get()
         }
     }
+
+    /** Periodic outbound check for a queued remote sync request; independent of the 6h data sync. */
+    fun scheduleRemoteChecks(context: Context) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val request = PeriodicWorkRequestBuilder<RemoteSyncCheckWorker>(15, TimeUnit.MINUTES)
+                    .setConstraints(
+                        Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+                    )
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
+                    .addTag("remote_sync_check")
+                    .build()
+                WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                    REMOTE_CHECK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request
+                ).result.get()
+            }
+        }
+    }
+
+    /** Hand a claimed remote request to the existing serialized sync worker. */
+    suspend fun enqueueRemote(context: Context, requestId: String, claimToken: String): java.util.UUID =
+        scheduleMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val manager = WorkManager.getInstance(context)
+                val name = "HealthConnectRemoteSync:$requestId"
+                val pending = manager.getWorkInfosForUniqueWork(name).get().firstOrNull { !it.state.isFinished }
+                if (pending != null) return@withContext pending.id
+                val data = Data.Builder()
+                    .putString("remote_request_id", requestId)
+                    .putString("remote_claim_token", claimToken)
+                    .build()
+                val request = OneTimeWorkRequestBuilder<HealthConnectDailyWorker>()
+                    .setInputData(data).addTag("remote_sync").build()
+                manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request).result.get()
+                request.id
+            }
+        }
 
     suspend fun enqueueManual(context: Context, data: Data = Data.EMPTY): java.util.UUID = scheduleMutex.withLock {
         withContext(Dispatchers.IO) {
