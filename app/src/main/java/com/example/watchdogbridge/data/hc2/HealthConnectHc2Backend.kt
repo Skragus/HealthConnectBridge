@@ -1,0 +1,243 @@
+package com.example.watchdogbridge.data.hc2
+
+import android.content.Context
+import android.util.Log
+import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.changes.DeletionChange
+import androidx.health.connect.client.changes.UpsertionChange
+import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
+import androidx.health.connect.client.records.BasalMetabolicRateRecord
+import androidx.health.connect.client.records.BloodGlucoseRecord
+import androidx.health.connect.client.records.BloodPressureRecord
+import androidx.health.connect.client.records.BodyFatRecord
+import androidx.health.connect.client.records.BodyTemperatureRecord
+import androidx.health.connect.client.records.BodyWaterMassRecord
+import androidx.health.connect.client.records.BoneMassRecord
+import androidx.health.connect.client.records.DistanceRecord
+import androidx.health.connect.client.records.ElevationGainedRecord
+import androidx.health.connect.client.records.ExerciseSessionRecord
+import androidx.health.connect.client.records.FloorsClimbedRecord
+import androidx.health.connect.client.records.HeartRateRecord
+import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.HeightRecord
+import androidx.health.connect.client.records.HydrationRecord
+import androidx.health.connect.client.records.LeanBodyMassRecord
+import androidx.health.connect.client.records.NutritionRecord
+import androidx.health.connect.client.records.OxygenSaturationRecord
+import androidx.health.connect.client.records.Record
+import androidx.health.connect.client.records.RespiratoryRateRecord
+import androidx.health.connect.client.records.RestingHeartRateRecord
+import androidx.health.connect.client.records.SleepSessionRecord
+import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
+import androidx.health.connect.client.records.Vo2MaxRecord
+import androidx.health.connect.client.records.WeightRecord
+import androidx.health.connect.client.request.AggregateRequest
+import androidx.health.connect.client.request.ChangesTokenRequest
+import androidx.health.connect.client.request.ReadRecordsRequest
+import androidx.health.connect.client.time.TimeRangeFilter
+import com.example.watchdogbridge.data.PreferencesRepository
+import com.google.gson.JsonElement
+import kotlinx.coroutines.CancellationException
+import java.time.Duration
+import java.time.Instant
+
+/**
+ * Real Health Connect source for hc/2. Native identities, revisions, precise
+ * instants, offsets and stage order are preserved by Gson serialization of the
+ * library records (same field shape as the cycle 1 wire fixtures). Never logs
+ * payloads, credentials or change tokens.
+ */
+class HealthConnectHc2Backend(
+    context: Context,
+    private val prefs: PreferencesRepository,
+) : Hc2Backend {
+    private val tag = "Hc2Backend"
+    private val client by lazy { HealthConnectClient.getOrCreate(context) }
+
+    override val deviceId: String get() = prefs.getDeviceId()
+    override val epoch: String get() = prefs.getEpoch()
+
+    private val recordTypes = listOf(
+        StepsRecord::class,
+        SleepSessionRecord::class,
+        HeartRateRecord::class,
+        RestingHeartRateRecord::class,
+        ExerciseSessionRecord::class,
+        WeightRecord::class,
+        BodyFatRecord::class,
+        NutritionRecord::class,
+        ActiveCaloriesBurnedRecord::class,
+        TotalCaloriesBurnedRecord::class,
+        DistanceRecord::class,
+        HydrationRecord::class,
+        BloodPressureRecord::class,
+        Vo2MaxRecord::class,
+        BasalMetabolicRateRecord::class,
+        BodyWaterMassRecord::class,
+        BoneMassRecord::class,
+        LeanBodyMassRecord::class,
+        FloorsClimbedRecord::class,
+        ElevationGainedRecord::class,
+        OxygenSaturationRecord::class,
+        RespiratoryRateRecord::class,
+        HeartRateVariabilityRmssdRecord::class,
+        BodyTemperatureRecord::class,
+        HeightRecord::class,
+        BloodGlucoseRecord::class,
+    ).associateBy { it.simpleName ?: "" }
+
+    private val historyPermission = "android.permission.health.READ_HEALTH_DATA_HISTORY"
+
+    override suspend fun grantedPermissions(): Set<String> = try {
+        client.permissionController.getGrantedPermissions()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Log.w(tag, "permission read failed error=${error.javaClass.simpleName}")
+        emptySet()
+    }
+
+    override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+        val kclass = recordTypes[type] ?: return TypeRead.NoData("unavailable")
+        val granted = grantedPermissions()
+        val permission = Hc2SyncEngine.readPermission(type)
+        if (permission == null || permission !in granted) return TypeRead.NoData("permission_denied")
+        if (start < Instant.now().minus(Duration.ofDays(30)) && historyPermission !in granted) {
+            return TypeRead.NoData("history_limited")
+        }
+        val filter = TimeRangeFilter.between(start, end)
+        val collected = mutableListOf<Record>()
+        val seenTokens = mutableSetOf<String>()
+        var token: String? = null
+        try {
+            do {
+                val response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = kclass,
+                        timeRangeFilter = filter,
+                        pageSize = 1000,
+                    )
+                )
+                collected.addAll(response.records)
+                token = response.pageToken?.takeIf { it.isNotBlank() }
+                if (token != null && !seenTokens.add(token)) {
+                    throw IllegalStateException("repeated page token")
+                }
+            } while (token != null)
+            val elements = collected.sortedBy { it.metadata.id }.map { Hc2Json.recordTree(it) }
+            return TypeRead.Complete(elements)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: SecurityException) {
+            return TypeRead.NoData("permission_denied")
+        } catch (error: UnsupportedOperationException) {
+            return TypeRead.NoData("unavailable")
+        } catch (error: Exception) {
+            Log.w(tag, "read failed type=$type error=${error.javaClass.simpleName}")
+            if (collected.isNotEmpty()) {
+                val elements = collected.map { Hc2Json.recordTree(it) }
+                val bounds = actualBounds(elements, start, end)
+                return TypeRead.Partial(elements, bounds.first, bounds.second)
+            }
+            return TypeRead.NoData("failed")
+        }
+    }
+
+    private fun actualBounds(
+        elements: List<JsonElement>,
+        start: Instant,
+        end: Instant,
+    ): Pair<Instant, Instant> {
+        var low: Instant? = null
+        var high: Instant? = null
+        for (element in elements) {
+            if (!element.isJsonObject) continue
+            val obj = element.asJsonObject
+            val startText = obj.get("startTime")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: obj.get("time")?.takeIf { it.isJsonPrimitive }?.asString
+            val endText = obj.get("endTime")?.takeIf { it.isJsonPrimitive }?.asString ?: startText
+            val recordStart = try { startText?.let(Instant::parse) } catch (_: Exception) { null }
+            val recordEnd = try { endText?.let(Instant::parse) } catch (_: Exception) { null }
+            if (recordStart != null && (low == null || recordStart < low)) low = recordStart
+            if (recordEnd != null && (high == null || recordEnd > high)) high = recordEnd
+        }
+        val lo = maxOf(start, low ?: start)
+        val hi = minOf(end, high ?: end)
+        return if (lo < hi) lo to hi else start to end
+    }
+
+    override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead {
+        val granted = grantedPermissions()
+        if (Hc2SyncEngine.readPermission("StepsRecord") !in granted) {
+            return AggregateRead.NoData("permission_denied")
+        }
+        return try {
+            val result = client.aggregate(
+                AggregateRequest(
+                    metrics = setOf(StepsRecord.COUNT_TOTAL),
+                    timeRangeFilter = TimeRangeFilter.between(start, end),
+                    dataOriginFilter = emptySet(),
+                )
+            )
+            val count = result[StepsRecord.COUNT_TOTAL]
+            if (count == null) AggregateRead.NoData("unavailable") else AggregateRead.Value(count)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: SecurityException) {
+            AggregateRead.NoData("permission_denied")
+        } catch (error: UnsupportedOperationException) {
+            AggregateRead.NoData("unavailable")
+        } catch (error: Exception) {
+            Log.w(tag, "aggregate failed error=${error.javaClass.simpleName}")
+            AggregateRead.NoData("failed")
+        }
+    }
+
+    override suspend fun changesToken(type: String): String? {
+        val kclass = recordTypes[type] ?: return null
+        return try {
+            client.getChangesToken(ChangesTokenRequest(recordTypes = setOf(kclass)))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Provider/SDK capability gap: snapshot-only for this type.
+            null
+        }
+    }
+
+    override suspend fun drainChanges(type: String, token: String): ChangesDrain {
+        val kclass = recordTypes[type]
+            ?: return ChangesDrain(emptyList(), emptyList(), token, expired = true)
+        val upserts = mutableListOf<String>()
+        val deletes = mutableListOf<String>()
+        var current = token
+        var pages = 0
+        return try {
+            while (pages < 20) {
+                val response = client.getChanges(current)
+                if (response.changesTokenExpired) {
+                    return ChangesDrain(emptyList(), emptyList(), token, expired = true)
+                }
+                for (change in response.changes) {
+                    when (change) {
+                        is UpsertionChange -> upserts.add(change.record.metadata.id)
+                        is DeletionChange -> deletes.add(change.recordId)
+                    }
+                }
+                current = response.nextChangesToken
+                pages++
+                if (!response.hasMore) {
+                    return ChangesDrain(upserts, deletes, current, expired = false)
+                }
+            }
+            ChangesDrain(upserts, deletes, current, expired = false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(tag, "changes drain failed type=$type error=${error.javaClass.simpleName}")
+            ChangesDrain(emptyList(), emptyList(), token, expired = false)
+        }
+    }
+}

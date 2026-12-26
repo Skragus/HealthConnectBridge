@@ -1,10 +1,21 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **3.0.0** (`versionCode 3`). See
-[HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the historical sync details and
+Current source version: **4.0.0** (`versionCode 5`). See
+[HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
+sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and
 recovery procedures.
+
+## hc/2 per-type sync (4.0.0)
+
+With an hc/2 sync credential entered under Settings (`hc/2 sync credential`),
+the same serialized six-hour/manual worker uploads `POST /v2/ingest/health-connect`
+per-type windows with durable receipts, unchanged confirmations, deletions and
+sleep/stage plus all-origin daily `StepsAggregate` evidence. A 15-minute
+outbound check claims an authorized Kernel remote-sync request and hands it to
+that same worker. With the hc/2 credential blank the legacy v1 path below
+remains in force. See [HC2_SYNC.md](HC2_SYNC.md).
 
 HealthConnectBridge is the Android app behind WatchdogBridge. It reads Health
 Connect records, preserves original record timestamps and source identities,

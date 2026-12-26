@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var lookback by remember { mutableStateOf(prefs.getLookbackDays().toString()) }
             var key by remember { mutableStateOf(prefs.getApiKey()) }
+            var v2key by remember { mutableStateOf(prefs.getV2ApiKey()) }
             var start by remember { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
             var end by remember { mutableStateOf(LocalDate.now().toString()) }
             WatchdogBridgeTheme {
@@ -69,12 +70,14 @@ class MainActivity : ComponentActivity() {
                         Button(onClick = { lifecycleScope.launch { permissions.launch(health.getPermissions()) } }) { Text("Health Connect Permissions") }
                         OutlinedTextField(value = lookback, onValueChange = { lookback = it }, label = { Text("Lookback days (1–30, includes today)") })
                         OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("API key") }, visualTransformation = PasswordVisualTransformation())
+                        OutlinedTextField(value = v2key, onValueChange = { v2key = it }, label = { Text("hc/2 sync credential (blank keeps legacy)") }, visualTransformation = PasswordVisualTransformation())
                         Button(onClick = {
                             val days = lookback.toIntOrNull()
                             if (days == null || days !in 1..30) status = "Choose 1–30 lookback days"
                             else {
                                 prefs.setLookbackDays(days)
                                 prefs.setApiKey(key)
+                                prefs.setV2ApiKey(v2key)
                                 WorkerUtil.scheduleWorkers(applicationContext)
                                 status = "Settings saved"
                             }
@@ -161,7 +164,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enqueue(data: Data) {
         lifecycleScope.launch {
-            if (prefs.getApiKey().isBlank()) { status = "Save your API key before syncing"; return@launch }
+            if (prefs.getApiKey().isBlank() && !prefs.isHc2Configured()) { status = "Save your API key before syncing"; return@launch }
             val id = WorkerUtil.enqueueManual(applicationContext, data)
             WorkManager.getInstance(applicationContext).getWorkInfoByIdLiveData(id).observe(this@MainActivity) {
                 if (it != null) status = "Historical sync: ${it.state}"
@@ -175,7 +178,7 @@ class MainActivity : ComponentActivity() {
                 WorkManager.getInstance(applicationContext).getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get()
             }
             val active = infos.firstOrNull { !it.state.isFinished }
-            status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
+            status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nTransport: ${if (prefs.isHc2Configured()) "hc/2 per-type receipts" else "legacy daily snapshot"}\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
         }
     }
 }

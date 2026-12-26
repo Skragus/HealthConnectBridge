@@ -1,0 +1,184 @@
+package com.example.watchdogbridge.data.hc2
+
+import com.google.gson.Gson
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonPrimitive
+import com.google.gson.JsonSerializationContext
+import com.google.gson.JsonSerializer
+import java.lang.reflect.Type
+import java.time.Instant
+
+/** hc/2 request builders. Every body is canonical JSON persisted before sending. */
+object Hc2Json {
+    val gson: Gson = GsonBuilder()
+        .registerTypeAdapter(Instant::class.java, object : JsonSerializer<Instant> {
+            override fun serialize(
+                src: Instant?,
+                typeOfSrc: Type?,
+                context: JsonSerializationContext?,
+            ): JsonElement = JsonPrimitive(src?.toString())
+        })
+        .create()
+
+    fun recordTree(record: Any): JsonElement = gson.toJsonTree(record)
+
+    private fun base(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        state: String,
+    ): JsonObject = JsonObject().apply {
+        addProperty("contract", HC2_CONTRACT)
+        addProperty("request_id", requestId)
+        addProperty("device", device)
+        addProperty("epoch", epoch)
+        addProperty("type", type)
+        addProperty("captured_at", iso(capturedAt))
+        addProperty("start", window.startIso)
+        addProperty("end", window.endIso)
+        addProperty("state", state)
+    }
+
+    private fun JsonObject.bounds(actualStart: Instant, actualEnd: Instant) {
+        addProperty("actual_start", iso(actualStart))
+        addProperty("actual_end", iso(actualEnd))
+    }
+
+    private fun JsonObject.records(records: List<JsonElement>) {
+        val array = JsonArray()
+        records.forEach { array.add(it) }
+        add("records", array)
+    }
+
+    private fun emit(body: JsonObject): String = CanonicalJson.canonical(body)
+
+    fun recordsUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        state: String,
+        records: List<JsonElement>,
+        actualStart: Instant = window.start,
+        actualEnd: Instant = window.end,
+    ): String = base(type, requestId, epoch, device, capturedAt, window, state).apply {
+        bounds(actualStart, actualEnd)
+        records(records)
+    }.let(::emit)
+
+    fun confirmUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        digest: String,
+    ): String = base(type, requestId, epoch, device, capturedAt, window, "complete").apply {
+        bounds(window.start, window.end)
+        addProperty("confirm", digest)
+    }.let(::emit)
+
+    fun pageUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        scan: String,
+        number: Int,
+        total: Int,
+        records: List<JsonElement>,
+    ): String = base(type, requestId, epoch, device, capturedAt, window, "page").apply {
+        bounds(window.start, window.end)
+        add("page", JsonObject().apply {
+            addProperty("scan", scan)
+            addProperty("number", number)
+            addProperty("total", total)
+        })
+        records(records)
+    }.let(::emit)
+
+    fun stopUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        state: String,
+    ): String = emit(base(type, requestId, epoch, device, capturedAt, window, state))
+
+    fun failedUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+    ): String = emit(base(type, requestId, epoch, device, capturedAt, window, "failed"))
+
+    fun deleteUnit(
+        type: String,
+        requestId: String,
+        epoch: String,
+        device: String,
+        capturedAt: Instant,
+        window: Window,
+        ids: List<String>,
+    ): String = base(type, requestId, epoch, device, capturedAt, window, "complete").apply {
+        bounds(window.start, window.end)
+        val array = JsonArray()
+        ids.forEach { id -> array.add(JsonObject().apply { addProperty("delete", id) }) }
+        add("records", array)
+    }.let(::emit)
+
+    fun aggregateRecord(count: Long, window: Window): JsonObject = JsonObject().apply {
+        addProperty("origins", "all")
+        addProperty("count", count)
+        addProperty("startTime", window.startIso)
+        addProperty("endTime", window.endIso)
+    }
+
+    /** Redacted remote-sync outcome for the Kernel control channel (counts/states only). */
+    fun outcome(
+        report: SyncReport,
+        unchanged: Boolean,
+        blockingReason: String?,
+        maxUnits: Int = 64,
+    ): JsonObject {
+        val units = JsonArray()
+        report.units.take(maxUnits).forEach { unit ->
+            val item = JsonObject().apply {
+                addProperty("type", unit.type)
+                addProperty("state", unit.state)
+                addProperty("count", unit.count)
+                addProperty("unchanged", unit.unchanged)
+                unit.receipt?.let { addProperty("receipt", it) }
+            }
+            units.add(item)
+        }
+        val counts = JsonObject()
+        report.counts.forEach { (key, value) -> counts.addProperty(key, value) }
+        val receipts = JsonArray()
+        report.receipts.distinct().forEach { receipts.add(it) }
+        return JsonObject().apply {
+            addProperty("read_started_at", iso(report.startedAt))
+            addProperty("read_completed_at", iso(report.completedAt))
+            addProperty("unchanged", unchanged)
+            add("counts", counts)
+            add("units", units)
+            add("receipts", receipts)
+            if (blockingReason != null) addProperty("blocking_reason", blockingReason)
+        }
+    }
+}

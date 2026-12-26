@@ -48,6 +48,24 @@ class PreferencesRepository(context: Context) {
         sharedPreferences.edit().putString("api_key", key.trim()).apply()
     }
 
+    /** Separate hc/2 ingestion credential; blank keeps the legacy v1 path. */
+    fun getV2ApiKey(): String = sharedPreferences.getString("api_key_v2", null) ?: ""
+
+    fun setV2ApiKey(key: String) {
+        sharedPreferences.edit().putString("api_key_v2", key.trim()).apply()
+    }
+
+    fun isHc2Configured(): Boolean = getV2ApiKey().isNotBlank()
+
+    /** Stable hc/2 store epoch for this installation; never reused for another store. */
+    fun getEpoch(): String {
+        val existing = sharedPreferences.getString("hc2_epoch", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = "store-" + UUID.randomUUID().toString().take(13)
+        sharedPreferences.edit().putString("hc2_epoch", created).apply()
+        return created
+    }
+
     fun setLastSyncRun(timestamp: Long) {
         sharedPreferences.edit().putLong(KEY_LAST_SYNC_RUN, timestamp).apply()
     }

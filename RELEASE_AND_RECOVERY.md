@@ -95,7 +95,14 @@ Never use `adb install` on a package with a different signature; never run
   Verify CK health at `https://kernel.skragus.me/health`, check
   `contextkernel-api`/`contextkernel-ingest` logs, and confirm `hc_staging`
   + `health_connect_daily` receive rows with the existing `device_id`.
-- **Keystore restore:** copy the 1Password document back to
-  `~/.config/healthconnectbridge/signing/healthconnectbridge-release.keystore`
+- **hc/2 sync credential (4.0.0+):** stored only in app preferences under
+  `api_key_v2` (masked Settings field, never logged or committed). Issue it in
+  ContextKernel `INGEST_SOURCE_CREDENTIALS` with the same producer id
+  (`watchdogbridge`), the phone's `device_ids`, a stable `epoch`, `types` and
+  domains `sleep`, `steps`, `weight`, `nutrition`, `health_connect_raw`; keep
+  the existing v1 key entry. Blank restores the legacy path. The hc/2 store
+  `epoch` is generated once per install (`hc2_epoch`) and must not be reused
+  for another store.
+- **Keystore restore:** copy the 1Password document back to `~/.config/healthconnectbridge/signing/healthconnectbridge-release.keystore`
   (chmod 600), confirm the SHA-256 certificate fingerprint, and keep the same
   GitHub secrets (`ANDROID_KEYSTORE_BASE64` is base64 of that file).
