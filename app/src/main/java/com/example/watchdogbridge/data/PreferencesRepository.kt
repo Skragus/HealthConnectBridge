@@ -57,14 +57,8 @@ class PreferencesRepository(context: Context) {
 
     fun isHc2Configured(): Boolean = getV2ApiKey().isNotBlank()
 
-    /** Stable hc/2 store epoch for this installation; never reused for another store. */
-    fun getEpoch(): String {
-        val existing = sharedPreferences.getString("hc2_epoch", null)
-        if (!existing.isNullOrBlank()) return existing
-        val created = "store-" + UUID.randomUUID().toString().take(13)
-        sharedPreferences.edit().putString("hc2_epoch", created).apply()
-        return created
-    }
+    /** Stable hc/2 store epoch for this installation: derived from the preserved device id. */
+    fun getEpoch(): String = "store-" + getDeviceId()
 
     fun setLastSyncRun(timestamp: Long) {
         sharedPreferences.edit().putLong(KEY_LAST_SYNC_RUN, timestamp).apply()
