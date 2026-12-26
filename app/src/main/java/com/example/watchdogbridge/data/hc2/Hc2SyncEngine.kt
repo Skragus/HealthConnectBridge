@@ -32,6 +32,13 @@ class Hc2SyncEngine(
         const val DELETE_WINDOW_MILLIS = 1000L
         val STOP_STATES = setOf("permission_denied", "disabled", "history_limited", "unavailable")
         val PERMANENT_STOP = setOf("permission_denied", "history_limited")
+        /** Per-type Changes feeds for the domains that need reliable deletions/late edits. */
+        val CHANGES_TYPES = setOf(
+            "StepsRecord",
+            "SleepSessionRecord",
+            "WeightRecord",
+            "NutritionRecord",
+        )
 
         fun readPermission(type: String): String? = when (type) {
             "StepsRecord" -> "android.permission.health.READ_STEPS"
@@ -296,13 +303,18 @@ class Hc2SyncEngine(
         val previous = store.window(key)
         val capturedAt = now()
         // Acquire the Changes token before the bounded read (bootstrap safety).
-        var token = store.token(type)
-        if (token == null) {
-            val fresh = backend.changesToken(type)
-            if (fresh != null) {
-                store.putToken(type, fresh, epochMillis())
-                token = fresh
+        var token: String? = null
+        if (type in CHANGES_TYPES) {
+            token = store.token(type)
+            if (token == null) {
+                val fresh = backend.changesToken(type)
+                if (fresh != null) {
+                    store.putToken(type, fresh, epochMillis())
+                    token = fresh
+                }
             }
+        } else {
+            store.deleteToken(type)
         }
         val read = backend.readRecords(type, window.start, window.end)
         when (read) {
@@ -396,7 +408,7 @@ class Hc2SyncEngine(
         // Advance the per-type cursor only after durable window acceptance.
         if (run.authRejected || run.blocking == "request_conflict_identity" || run.blocking == "page_conflict") return
         if (store.pendingForType(type).any { it.kind == "window" || it.kind == "page" || it.kind == "partial" }) return
-        drainDeletes(type, window, token, run)
+        if (type in CHANGES_TYPES) drainDeletes(type, window, token, run)
     }
 
     private suspend fun sendFull(

@@ -77,8 +77,22 @@ without losing identity or preferences.
 
 ## Tests
 
-`./gradlew --no-daemon testProdDebugUnitTest` (25 tests): hc/2 canonical JSON
+`./gradlew --no-daemon testProdDebugUnitTest` (26 tests): hc/2 canonical JSON
 vector and sleep fixture digest, per-type complete/unchanged/reread/paged/
 partial/permission/auth-rejection/deletes/aggregate engine cases, Room 1→2
 migration with retained legacy ACK row, WorkManager schedule and remote-sync
 dedupe, existing pagination and update-manifest checks.
+
+## 4.0.2 fixes (post-deployment evidence)
+
+- Paged reads now pass the provider `pageToken` to subsequent
+  `ReadRecordsRequest` calls; previously any type exceeding one 1,000-record page
+  (StepsRecord, HeartRateRecord, DistanceRecord, TotalCaloriesBurnedRecord on a
+  long window) failed with a repeated-token error.
+- Provider calls are paced (800 ms per records page, 300 ms per daily aggregate,
+  200 ms per Changes call), granted permissions are cached per run, and a
+  Health Connect quota/rate exception waits 40 s and retries once.
+- Per-type Changes feeds are limited to StepsRecord, SleepSessionRecord,
+  WeightRecord and NutritionRecord (the domains needing deletion/late-edit
+  evidence); other types are snapshot-only, cutting provider call volume and
+  keeping long custom date-range backfills inside Health Connect rate limits.
