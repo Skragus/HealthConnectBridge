@@ -371,6 +371,30 @@ class Hc2EngineTest {
     }
 
     @Test
+    fun changesFeedsOnlyForCoreTypes() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            granted = setOf("android.permission.health.READ_BLOOD_GLUCOSE"),
+            reads = mutableMapOf("BloodGlucoseRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            tokenValue = "t-1",
+        )
+        val transport = FakeTransport()
+        engine(backend, store, transport, ids()).sync(window, listOf("BloodGlucoseRecord"), emptyList())
+        assertTrue(store.tokens.isEmpty())
+        val coreStore = MemoryStore()
+        val coreBackend = FakeBackend(
+            reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            tokenValue = "t-1",
+        )
+        val coreTransport = FakeTransport()
+        engine(coreBackend, coreStore, coreTransport, ids()).sync(
+            window, listOf("SleepSessionRecord"), emptyList()
+        )
+        assertTrue(coreStore.tokens.containsKey("SleepSessionRecord"))
+        assertEquals("t-1-next", coreStore.tokens["SleepSessionRecord"])
+    }
+
+    @Test
     fun failedUploadReplaysIdenticalRequestAfterRestart() = runBlocking {
         val store = MemoryStore()
         val backend = FakeBackend(reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))))

@@ -1,6 +1,7 @@
 package com.example.watchdogbridge.data.hc2
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.changes.DeletionChange
@@ -40,6 +41,7 @@ import androidx.health.connect.client.time.TimeRangeFilter
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.google.gson.JsonElement
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.time.Duration
 import java.time.Instant
 
@@ -90,13 +92,37 @@ class HealthConnectHc2Backend(
 
     private val historyPermission = "android.permission.health.READ_HEALTH_DATA_HISTORY"
 
-    override suspend fun grantedPermissions(): Set<String> = try {
-        client.permissionController.getGrantedPermissions()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (error: Exception) {
-        Log.w(tag, "permission read failed error=${error.javaClass.simpleName}")
-        emptySet()
+    private var lastProviderCall = 0L
+    @Volatile
+    private var cachedPermissions: Pair<Long, Set<String>>? = null
+
+    /** Pace Health Connect provider calls to stay inside its read rate limits. */
+    private suspend fun pace(intervalMs: Long) {
+        val wait = intervalMs - (SystemClock.elapsedRealtime() - lastProviderCall)
+        if (wait > 0) delay(wait)
+        lastProviderCall = SystemClock.elapsedRealtime()
+    }
+
+    private fun isQuota(error: Exception): Boolean {
+        val message = error.message?.lowercase() ?: return false
+        return message.contains("quota") ||
+            message.contains("too many") ||
+            message.contains("rate limit")
+    }
+
+    override suspend fun grantedPermissions(): Set<String> {
+        val now = SystemClock.elapsedRealtime()
+        cachedPermissions?.let { (at, value) -> if (now - at < 20_000) return value }
+        val value = try {
+            client.permissionController.getGrantedPermissions()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(tag, "permission read failed error=${error.javaClass.simpleName}")
+            emptySet()
+        }
+        cachedPermissions = SystemClock.elapsedRealtime() to value
+        return value
     }
 
     override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
@@ -108,40 +134,51 @@ class HealthConnectHc2Backend(
             return TypeRead.NoData("history_limited")
         }
         val filter = TimeRangeFilter.between(start, end)
-        val collected = mutableListOf<Record>()
-        val seenTokens = mutableSetOf<String>()
-        var token: String? = null
-        try {
-            do {
-                val response = client.readRecords(
-                    ReadRecordsRequest(
-                        recordType = kclass,
-                        timeRangeFilter = filter,
-                        pageSize = 1000,
+        var attempt = 0
+        while (true) {
+            attempt++
+            val collected = mutableListOf<Record>()
+            val seenTokens = mutableSetOf<String>()
+            var token: String? = null
+            try {
+                do {
+                    pace(800)
+                    val response = client.readRecords(
+                        ReadRecordsRequest(
+                            recordType = kclass,
+                            timeRangeFilter = filter,
+                            pageSize = 1000,
+                            pageToken = token,
+                        )
                     )
-                )
-                collected.addAll(response.records)
-                token = response.pageToken?.takeIf { it.isNotBlank() }
-                if (token != null && !seenTokens.add(token)) {
-                    throw IllegalStateException("repeated page token")
+                    collected.addAll(response.records)
+                    token = response.pageToken?.takeIf { it.isNotBlank() }
+                    if (token != null && !seenTokens.add(token)) {
+                        throw IllegalStateException("repeated page token")
+                    }
+                } while (token != null)
+                val elements = collected.sortedBy { it.metadata.id }.map { Hc2Json.recordTree(it) }
+                return TypeRead.Complete(elements)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SecurityException) {
+                return TypeRead.NoData("permission_denied")
+            } catch (error: UnsupportedOperationException) {
+                return TypeRead.NoData("unavailable")
+            } catch (error: Exception) {
+                if (attempt == 1 && isQuota(error)) {
+                    // Provider read quota: wait once for the window to recover.
+                    delay(40_000)
+                    continue
                 }
-            } while (token != null)
-            val elements = collected.sortedBy { it.metadata.id }.map { Hc2Json.recordTree(it) }
-            return TypeRead.Complete(elements)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: SecurityException) {
-            return TypeRead.NoData("permission_denied")
-        } catch (error: UnsupportedOperationException) {
-            return TypeRead.NoData("unavailable")
-        } catch (error: Exception) {
-            Log.w(tag, "read failed type=$type error=${error.javaClass.simpleName}")
-            if (collected.isNotEmpty()) {
-                val elements = collected.map { Hc2Json.recordTree(it) }
-                val bounds = actualBounds(elements, start, end)
-                return TypeRead.Partial(elements, bounds.first, bounds.second)
+                Log.w(tag, "read failed type=$type error=${error.javaClass.simpleName}")
+                if (collected.isNotEmpty()) {
+                    val elements = collected.map { Hc2Json.recordTree(it) }
+                    val bounds = actualBounds(elements, start, end)
+                    return TypeRead.Partial(elements, bounds.first, bounds.second)
+                }
+                return TypeRead.NoData("failed")
             }
-            return TypeRead.NoData("failed")
         }
     }
 
@@ -173,31 +210,45 @@ class HealthConnectHc2Backend(
         if (Hc2SyncEngine.readPermission("StepsRecord") !in granted) {
             return AggregateRead.NoData("permission_denied")
         }
-        return try {
-            val result = client.aggregate(
-                AggregateRequest(
-                    metrics = setOf(StepsRecord.COUNT_TOTAL),
-                    timeRangeFilter = TimeRangeFilter.between(start, end),
-                    dataOriginFilter = emptySet(),
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                pace(300)
+                val result = client.aggregate(
+                    AggregateRequest(
+                        metrics = setOf(StepsRecord.COUNT_TOTAL),
+                        timeRangeFilter = TimeRangeFilter.between(start, end),
+                        dataOriginFilter = emptySet(),
+                    )
                 )
-            )
-            val count = result[StepsRecord.COUNT_TOTAL]
-            if (count == null) AggregateRead.NoData("unavailable") else AggregateRead.Value(count)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: SecurityException) {
-            AggregateRead.NoData("permission_denied")
-        } catch (error: UnsupportedOperationException) {
-            AggregateRead.NoData("unavailable")
-        } catch (error: Exception) {
-            Log.w(tag, "aggregate failed error=${error.javaClass.simpleName}")
-            AggregateRead.NoData("failed")
+                val count = result[StepsRecord.COUNT_TOTAL]
+                return if (count == null) {
+                    AggregateRead.NoData("unavailable")
+                } else {
+                    AggregateRead.Value(count)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SecurityException) {
+                return AggregateRead.NoData("permission_denied")
+            } catch (error: UnsupportedOperationException) {
+                return AggregateRead.NoData("unavailable")
+            } catch (error: Exception) {
+                if (attempt == 1 && isQuota(error)) {
+                    delay(40_000)
+                    continue
+                }
+                Log.w(tag, "aggregate failed error=${error.javaClass.simpleName}")
+                return AggregateRead.NoData("failed")
+            }
         }
     }
 
     override suspend fun changesToken(type: String): String? {
         val kclass = recordTypes[type] ?: return null
         return try {
+            pace(200)
             client.getChangesToken(ChangesTokenRequest(recordTypes = setOf(kclass)))
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -216,6 +267,7 @@ class HealthConnectHc2Backend(
         var pages = 0
         return try {
             while (pages < 20) {
+                pace(200)
                 val response = client.getChanges(current)
                 if (response.changesTokenExpired) {
                     return ChangesDrain(emptyList(), emptyList(), token, expired = true)
