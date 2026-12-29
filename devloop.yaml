@@ -1,0 +1,17 @@
+version: 1
+repo: Skragus/HealthConnectBridge
+default_branch: main
+risk_profile: infrastructure
+checks:
+  - name: healthconnectbridge-unit
+    run: ["sh", "scripts/check.sh"]
+required_checks: ["build"]
+review:
+  profile: independent
+release:
+  type: android_release
+  target: healthconnectbridge-android
+exclude_paths:
+  - "**/*.md"
+  - "docs/**"
+  - "*.md"
