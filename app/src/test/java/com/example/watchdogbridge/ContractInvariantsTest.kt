@@ -135,9 +135,23 @@ class ContractInvariantsTest {
         val database = repoFile("app/src/main/java/com/example/watchdogbridge/data/local/AppDatabase.kt")
         assertFalse(database.contains("fallbackToDestructiveMigration"))
         assertTrue(database.contains("MIGRATION_1_2"))
+        assertTrue("database builder must wire MIGRATION_1_2", database.contains(".addMigrations(MIGRATION_1_2)"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
+    }
+
+    @Test
+    fun backendRecordTypeMapCoversEveryDeclaredType() {
+        val source = repoFile(
+            "app/src/main/java/com/example/watchdogbridge/data/hc2/HealthConnectHc2Backend.kt"
+        )
+        for (type in HC2_RECORD_TYPES) {
+            assertTrue(
+                "HealthConnectHc2Backend.recordTypes is missing $type",
+                Regex("""\b${Regex.escape(type)}::class\b""").containsMatchIn(source),
+            )
+        }
     }
 
     @Test

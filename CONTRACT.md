@@ -71,18 +71,33 @@ content. hc/2 declares 27 types: 26 Health Connect record types (each with a
 READ permission mapping) plus all-origin daily `StepsAggregate`.
 *Evidence:* `ContractInvariantsTest.hc2DeclaresTwentySevenTypesIncludingStepsAggregate`,
 `ContractInvariantsTest.hc2RequestEnvelopeCarriesProducerBindingAndDeclaredType`,
+`ContractInvariantsTest.backendRecordTypeMapCoversEveryDeclaredType`,
 `ContractInvariantsTest.apiBindsProducerHeadersAndKeepsCredentialsOutOfLogs`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`.
 
 **C5. hc/2 state is replay-exact and never acknowledges unaccepted data.**
 Every unit body is canonical JSON persisted in Room before the first send and
-replayed verbatim with the same request id until a durable receipt. Unchanged
-windows send a digest confirmation instead of records; a `409 reread_required`
-clears the baseline and performs one bounded full reread with a fresh request
-id. Scans over 1,000 records are paged with a stable scan id and all pages are
-spooled before the first send. Partial, failed, permission-limited and
-unavailable reads never advance the last-good digest; the per-type Changes
-cursor advances only after durable acceptance of the window and delete batches.
+replayed verbatim with the same request id until acceptance or terminal
+rejection. Only acceptance produces a receipt; a `409` conflict or a permanent
+rejection deletes the pending unit without one. Unchanged windows send a digest
+confirmation instead of records; a `409 reread_required` clears the baseline
+and performs one bounded full reread with a fresh request id. Scans over 1,000
+records are paged with a stable scan id and all pages are spooled before the
+first send. Partial, failed, permission-limited and unavailable reads never
+advance the last-good digest. The last delete batch of a drain carries the next
+Changes cursor, and that cursor is persisted only after durable acceptance of
+that batch; a drain with no deletions persists the drained next token
+immediately.
+*Known gap (separate ticket):* the guard before `drainDeletes` skips only
+`authorization_rejected`, `request_conflict_identity` and `page_conflict`
+blocking plus pending `window`/`page`/`partial` units. A permanently rejected
+(`rejected_*`) window, page or partial unit is already deleted from the spool
+at that point, and a retryable failed `confirm` leaves a pending `confirm` unit
+the guard does not check, so either path still runs the drain and can advance
+the Changes cursor to the next token without accepted window data. This is a
+tracked engine gap, not an intended property;
+`deletesUseChangesCursorAndAdvanceOnlyAfterAcceptance` currently covers only
+the accepted-delete happy path.
 *Evidence:* `Hc2EngineTest.completeThenCheapUnchangedConfirm`,
 `Hc2EngineTest.rereadRequiredClearsBaselineAndResendsFullWithFreshRequestId`,
 `Hc2EngineTest.largeWindowIsPagedWithPersistedPagesAndFinalDigest`,
@@ -94,20 +109,31 @@ cursor advances only after durable acceptance of the window and delete batches.
 `HealthConnectHc2Backend` exhausts every records page with `pageToken` passed
 on each request, stops on a null/blank token and fails a type on a repeated
 token; it paces provider calls (800 ms per records page, 300 ms per daily
-aggregate, 200 ms per Changes call), caches granted permissions per run, and
-waits 40 s to retry once on a provider quota/rate-limit error. Changes feeds
-are limited to `StepsRecord`, `SleepSessionRecord`, `WeightRecord` and
-`NutritionRecord`; the token is acquired before the bounded read, and expiry,
-revoked permission or unsupported changes falls back to a fresh bounded read
-without looping.
-*Evidence:* `PaginationTest` (every page, blank final token, failure, repeated
-token), `ContractInvariantsTest.providerBackendPagesPacesAndRetriesQuotaOnce`,
+aggregate, 200 ms per Changes call), caches granted permissions for 20 s of
+`elapsedRealtime` TTL, and waits 40 s to retry once on a provider
+quota/rate-limit error. Changes feeds are limited to `StepsRecord`,
+`SleepSessionRecord`, `WeightRecord` and `NutritionRecord`; the token is
+acquired before the bounded read. A mid-drain token expiry deletes the token
+and fetches a fresh one, stopping that type for the run with
+`changes_token_expired`; missing or revoked permission deletes the token and
+stops the type with `permission_denied`; a type whose changes token cannot be
+obtained (unsupported changes) stays snapshot-only.
+*Evidence:* `ContractInvariantsTest.providerBackendPagesPacesAndRetriesQuotaOnce`
+(source guard for `pageToken = token`, the three `pace(...)` intervals, the
+one-shot quota retry and the 20 s permission cache),
 `ContractInvariantsTest.changesFeedsAreScopedToFourCoreTypes`,
 `Hc2EngineTest.changesTokenIsAcquiredBeforeBoundedReadAndDrainedAfterAcceptance`,
-`Hc2EngineTest.changesFeedsOnlyForCoreTypes`.
+`Hc2EngineTest.changesFeedsOnlyForCoreTypes`,
+`Hc2EngineTest.permissionDeniedStopsTypeOnceWithoutTokenOrEndlessRetry`.
+Gap: `PaginationTest` exercises the legacy `PageReader.readAllPages` helper
+used by `HealthConnectRepository`, not the hc/2 backend's own page loop; the
+blank final-token stop and repeated-token failure in
+`HealthConnectHc2Backend.readRecords` have no dedicated unit test, and no unit
+test exercises a mid-drain token expiry.
 Verification procedure for the provider-only parts: confirm the named source
-guards in `HealthConnectHc2Backend.kt` still match and run a real-device
-Health Connect sync over a >1,000-record window before release.
+guards and the paging loop in `HealthConnectHc2Backend.kt` still match, and
+run a real-device Health Connect sync over a >1,000-record window before
+release.
 
 ## 3. Local state, identity and in-place upgrade
 
@@ -124,15 +150,17 @@ to resolve a signature or upgrade problem.
 *Evidence:* `Hc2MigrationTest.upgradesRoomWithoutDestructiveFallbackAndKeepsLegacyAckHistory`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
 `PreferencesContractTest.newInstallationGetsStableDeviceIdEpochAndBoundedLookback`,
+`PreferencesContractTest.lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite`,
 `ContractInvariantsTest.upgradeAndLegacySwitchHaveNoDestructiveFallback`.
 
 ## 4. Release and CI boundary
 
-**C8. Ordinary CI never sees release signing secrets; signed releases run
-only for matching version tags.** Pull-request and `main` runs execute unit
-tests only (`testProdDebugUnitTest`). Android signing secrets are decoded only
-in a `push` of a `refs/tags/v*` tag, and release publication additionally
-requires the tag to equal `v<versionName>`. Release identity is fixed: package
+**C8. Ordinary CI never sees release signing secrets; signing runs only on
+`v*` tag pushes and release publication only for the matching tag.**
+Pull-request and `main` runs execute unit tests only
+(`testProdDebugUnitTest`). Android signing secrets are decoded only in a `push`
+of a `refs/tags/v*` tag, and release publication additionally requires the tag
+to equal `v<versionName>`. Release identity is fixed: package
 `com.example.watchdogbridge`, higher `versionCode`, same signing certificate
 (pinned SHA-256 `9ce556dcb4be44470da0f5f6399c1d858e8ba1d4b4c690158efb381ef1471575`);
 keystores, passwords, production credentials and `local.properties` are never

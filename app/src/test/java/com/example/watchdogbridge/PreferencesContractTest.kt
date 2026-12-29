@@ -62,4 +62,27 @@ class PreferencesContractTest {
         prefs.setLookbackDays(30)
         assertEquals(30, prefs.getLookbackDays())
     }
+
+    @Test
+    fun lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val shared = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+        shared.edit().putInt("lookback_days", 99).commit()
+        assertEquals(30, prefs.getLookbackDays())
+        shared.edit().putInt("lookback_days", 0).commit()
+        assertEquals(1, prefs.getLookbackDays())
+
+        for (bad in listOf(0, 31)) {
+            var rejected = false
+            try {
+                prefs.setLookbackDays(bad)
+            } catch (_: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue("setLookbackDays($bad) must be rejected", rejected)
+        }
+        assertEquals(1, prefs.getLookbackDays())
+    }
 }
