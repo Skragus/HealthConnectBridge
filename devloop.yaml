@@ -18,3 +18,5 @@ exclude_paths:
   # Test sources are not release content: a docs/test-only change must not
   # trigger a signed Android release.
   - "app/src/test/**"
+  # DevLoop config is delivery metadata, not release content.
+  - "devloop.yaml"
