@@ -41,6 +41,7 @@ jobs:
           ./gradlew --no-daemon testProdDebugUnitTest
 
       - name: Prepare signing key
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -58,9 +59,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build signed prod release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: ./gradlew --no-daemon assembleProdRelease
 
       - name: Verify signature and package release assets
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         id: package
         run: |
           set -euo pipefail
