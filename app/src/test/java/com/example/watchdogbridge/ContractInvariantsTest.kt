@@ -1,0 +1,198 @@
+package com.example.watchdogbridge
+
+import com.example.healthconnectbridge.BuildConfig
+import com.example.watchdogbridge.data.hc2.AGGREGATE_TYPE
+import com.example.watchdogbridge.data.hc2.CanonicalJson
+import com.example.watchdogbridge.data.hc2.HC2_CONTRACT
+import com.example.watchdogbridge.data.hc2.HC2_RECORD_TYPES
+import com.example.watchdogbridge.data.hc2.Hc2Json
+import com.example.watchdogbridge.data.hc2.Hc2SyncEngine
+import com.example.watchdogbridge.data.hc2.Window
+import com.google.gson.JsonParser
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.time.Instant
+
+/**
+ * Permanent guards for enduring clauses in CONTRACT.md. These are static or
+ * pure JVM checks of contract wiring that is otherwise only exercised against
+ * a real Health Connect provider or GitHub Actions; change the contract and
+ * this test together when a clause is intentionally revised.
+ */
+class ContractInvariantsTest {
+    private fun repoRoot(): File {
+        var dir = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        while (!File(dir, "settings.gradle.kts").exists()) {
+            dir = dir.parentFile ?: error("Repository root not found from ${System.getProperty("user.dir")}")
+        }
+        return dir
+    }
+
+    private fun repoFile(path: String): String = File(repoRoot(), path).readText()
+
+    private fun workflowSteps(): List<String> {
+        val text = repoFile(".github/workflows/android.yml")
+        return text.split(Regex("(?m)^      - ")).drop(1)
+    }
+
+    @Test
+    fun hc2DeclaresTwentySevenTypesIncludingStepsAggregate() {
+        assertEquals("hc/2", HC2_CONTRACT)
+        assertEquals("StepsAggregate", AGGREGATE_TYPE)
+        assertEquals(26, HC2_RECORD_TYPES.size)
+        assertEquals(HC2_RECORD_TYPES.size, HC2_RECORD_TYPES.toSet().size)
+        assertFalse(AGGREGATE_TYPE in HC2_RECORD_TYPES)
+        for (type in HC2_RECORD_TYPES) {
+            assertTrue("missing read permission for $type", Hc2SyncEngine.readPermission(type) != null)
+        }
+        assertTrue("permission list must cover every declared record type",
+            HC2_RECORD_TYPES.all { Hc2SyncEngine.readPermission(it)?.startsWith("android.permission.health.READ_") == true })
+    }
+
+    @Test
+    fun hc2RequestEnvelopeCarriesProducerBindingAndDeclaredType() {
+        val window = Window(Instant.parse("2026-09-12T00:00:00Z"), Instant.parse("2026-09-13T00:00:00Z"))
+        val recordsUnit = JsonParser.parseString(
+            Hc2Json.recordsUnit(
+                "SleepSessionRecord", "req-1", "store-A", "phone-1",
+                Instant.parse("2026-09-13T03:00:00Z"), window, "complete",
+                listOf(JsonParser.parseString("""{"metadata":{"id":"night"}}""")),
+            )
+        ).asJsonObject
+        assertEquals("hc/2", recordsUnit.get("contract").asString)
+        assertEquals("store-A", recordsUnit.get("epoch").asString)
+        assertEquals("phone-1", recordsUnit.get("device").asString)
+        assertEquals("SleepSessionRecord", recordsUnit.get("type").asString)
+        assertEquals("req-1", recordsUnit.get("request_id").asString)
+        assertEquals("2026-09-12T00:00:00Z", recordsUnit.get("start").asString)
+        assertEquals("2026-09-13T00:00:00Z", recordsUnit.get("end").asString)
+        assertEquals(1, recordsUnit.getAsJsonArray("records").size())
+
+        val delete = JsonParser.parseString(
+            Hc2Json.deleteUnit(
+                "SleepSessionRecord", "req-2", "store-A", "phone-1",
+                Instant.parse("2026-09-13T03:00:00Z"), window, listOf("gone-1"),
+            )
+        ).asJsonObject
+        assertEquals("gone-1", delete.getAsJsonArray("records").single().asJsonObject.get("delete").asString)
+
+        val aggregate = Hc2Json.aggregateRecord(8050, window)
+        assertEquals("all", aggregate.get("origins").asString)
+        assertEquals(8050, aggregate.get("count").asInt)
+        assertEquals("2026-09-12T00:00:00Z", aggregate.get("startTime").asString)
+        assertEquals("2026-09-13T00:00:00Z", aggregate.get("endTime").asString)
+
+        val emitted = Hc2Json.confirmUnit(
+            "SleepSessionRecord", "req-3", "store-A", "phone-1",
+            Instant.parse("2026-09-13T03:00:00Z"), window, "digest",
+        )
+        assertEquals(emitted, CanonicalJson.canonical(JsonParser.parseString(emitted)))
+    }
+
+    @Test
+    fun changesFeedsAreScopedToFourCoreTypes() {
+        assertEquals(
+            setOf("StepsRecord", "SleepSessionRecord", "WeightRecord", "NutritionRecord"),
+            Hc2SyncEngine.CHANGES_TYPES,
+        )
+    }
+
+    @Test
+    fun providerBackendPagesPacesAndRetriesQuotaOnce() {
+        val source = repoFile(
+            "app/src/main/java/com/example/watchdogbridge/data/hc2/HealthConnectHc2Backend.kt"
+        )
+        assertTrue("readRecords must pass pageToken on every page",
+            Regex("""pageToken\s*=\s*token""").containsMatchIn(source))
+        assertTrue("records page pacing missing", source.contains("pace(800)"))
+        assertTrue("aggregate pacing missing", source.contains("pace(300)"))
+        assertTrue("changes pacing missing", source.contains("pace(200)"))
+        assertTrue("quota retry delay missing", source.contains("delay(40_000)"))
+        assertTrue("quota retry must be bounded to one retry", source.contains("attempt == 1 && isQuota(error)"))
+        assertTrue("permission cache missing", source.contains("20_000"))
+    }
+
+    @Test
+    fun apiBindsProducerHeadersAndKeepsCredentialsOutOfLogs() {
+        val source = repoFile(
+            "app/src/main/java/com/example/watchdogbridge/network/Hc2Api.kt"
+        )
+        assertTrue(source.contains("X-API-Key"))
+        assertTrue(source.contains("X-Source-ID"))
+        assertTrue(source.contains("\"watchdogbridge\""))
+        assertTrue(source.contains("v2/ingest/health-connect"))
+        assertTrue(source.contains("v2/bridge/sync-requests/next"))
+        assertTrue(source.contains("/result"))
+        assertFalse("Hc2Api must not log payloads or credentials", source.contains("Log."))
+    }
+
+    @Test
+    fun upgradeAndLegacySwitchHaveNoDestructiveFallback() {
+        val database = repoFile("app/src/main/java/com/example/watchdogbridge/data/local/AppDatabase.kt")
+        assertFalse(database.contains("fallbackToDestructiveMigration"))
+        assertTrue(database.contains("MIGRATION_1_2"))
+        assertTrue("database builder must wire MIGRATION_1_2", database.contains(".addMigrations(MIGRATION_1_2)"))
+        val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
+        assertTrue(worker.contains("if (prefs.isHc2Configured())"))
+        assertTrue(worker.contains("runHc2("))
+    }
+
+    @Test
+    fun backendRecordTypeMapCoversEveryDeclaredType() {
+        val source = repoFile(
+            "app/src/main/java/com/example/watchdogbridge/data/hc2/HealthConnectHc2Backend.kt"
+        )
+        for (type in HC2_RECORD_TYPES) {
+            assertTrue(
+                "HealthConnectHc2Backend.recordTypes is missing $type",
+                Regex("""\b${Regex.escape(type)}::class\b""").containsMatchIn(source),
+            )
+        }
+    }
+
+    @Test
+    fun workflowGatesSigningSecretsBehindVersionTagPush() {
+        val steps = workflowSteps()
+        val secretSteps = steps.filter { it.contains("secrets.ANDROID_") }
+        assertTrue("expected signing-secret steps", secretSteps.isNotEmpty())
+        for (step in secretSteps) {
+            assertTrue(
+                "step using Android signing secrets is not gated to a v* tag push: ${step.take(80)}",
+                step.contains("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"),
+            )
+        }
+        val unitTest = steps.first { it.contains("testProdDebugUnitTest") }
+        assertFalse(unitTest.contains("secrets."))
+        val publish = steps.first { it.contains("gh release create") }
+        assertTrue(publish.contains("if: startsWith(github.ref, 'refs/tags/v')"))
+        assertTrue(publish.contains("test \"\$GITHUB_REF_NAME\" = \"v\${{ steps.package.outputs.version_name }}\""))
+        val prepare = steps.first { it.contains("ANDROID_KEYSTORE_BASE64") }
+        assertTrue(prepare.contains("secrets.ANDROID_KEYSTORE_BASE64"))
+    }
+
+    @Test
+    fun localCheckMatchesCiUnitTestStepAndNeedsNoSecrets() {
+        val check = repoFile("scripts/check.sh")
+        assertTrue(check.contains("./gradlew --no-daemon testProdDebugUnitTest"))
+        assertFalse(check.contains("assembleProdRelease"))
+        assertFalse(check.contains("secrets."))
+        val workflow = repoFile(".github/workflows/android.yml")
+        assertTrue(workflow.contains("./gradlew --no-daemon testProdDebugUnitTest"))
+    }
+
+    @Test
+    fun releaseSignerAndPackageIdentityArePinnedEverywhere() {
+        val expectedSigner = "9ce556dcb4be44470da0f5f6399c1d858e8ba1d4b4c690158efb381ef1471575"
+        assertEquals("com.example.watchdogbridge", BuildConfig.APPLICATION_ID)
+        assertEquals(expectedSigner, BuildConfig.EXPECTED_SIGNER_SHA256)
+        val workflow = repoFile(".github/workflows/android.yml")
+        assertTrue(workflow.contains(expectedSigner))
+        assertTrue(workflow.contains("package: name='com.example.watchdogbridge'"))
+        val gradle = repoFile("app/build.gradle.kts")
+        assertNotNull(Regex("""applicationId\s*=.*com\.example\.watchdogbridge""").find(gradle))
+    }
+}

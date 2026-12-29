@@ -63,15 +63,24 @@ class Hc2EngineTest {
         var tokenValue: String? = "t-1",
         var drain: (String, String) -> ChangesDrain = { _, token -> ChangesDrain(emptyList(), emptyList(), "$token-next", false) },
     ) : Hc2Backend {
+        val events = mutableListOf<String>()
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         override suspend fun grantedPermissions() = granted
-        override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead =
-            reads[type] ?: TypeRead.Complete(emptyList())
+        override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+            events.add("read:$type")
+            return reads[type] ?: TypeRead.Complete(emptyList())
+        }
         override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead =
             aggregates[start.toString()] ?: AggregateRead.Value(0)
-        override suspend fun changesToken(type: String) = tokenValue
-        override suspend fun drainChanges(type: String, token: String) = drain(type, token)
+        override suspend fun changesToken(type: String): String? {
+            events.add("token:$type")
+            return tokenValue
+        }
+        override suspend fun drainChanges(type: String, token: String): ChangesDrain {
+            events.add("drain:$type")
+            return drain(type, token)
+        }
     }
 
     private class FakeTransport(var script: ((JsonObject, String) -> SendResult?)? = null) : Hc2Transport {
@@ -392,6 +401,18 @@ class Hc2EngineTest {
         )
         assertTrue(coreStore.tokens.containsKey("SleepSessionRecord"))
         assertEquals("t-1-next", coreStore.tokens["SleepSessionRecord"])
+    }
+
+    @Test
+    fun changesTokenIsAcquiredBeforeBoundedReadAndDrainedAfterAcceptance() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            tokenValue = "t-1",
+        )
+        val transport = FakeTransport()
+        engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals(listOf("token:SleepSessionRecord", "read:SleepSessionRecord", "drain:SleepSessionRecord"), backend.events)
     }
 
     @Test
