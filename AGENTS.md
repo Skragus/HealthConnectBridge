@@ -15,6 +15,8 @@ never push `main`, force-push, or edit the live checkout as a workflow.
 
 ## Local rules
 
+- Contract invariants and their permanent regression tests are in `CONTRACT.md`;
+  changing a clause/test is an intentional documented decision reviewed in the same PR.
 - Android release signing secrets are only decoded on `v*` tag pushes; PR and main runs
   execute unit tests only (`testProdDebugUnitTest`). Never add production signing
   material to ordinary PR checks or commit keystores/local.properties.
