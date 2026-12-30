@@ -382,7 +382,7 @@ class Hc2SyncEngine(
                 } else {
                     val digest = CanonicalJson.windowDigest(records)
                     val baseline = previous?.lastGoodDigest
-                    if (baseline != null && baseline == digest && !forceFresh) {
+                    val outcome = if (baseline != null && baseline == digest && !forceFresh) {
                         val id = newId()
                         val unit = Hc2PendingUnit(
                             requestId = id,
@@ -395,19 +395,26 @@ class Hc2SyncEngine(
                             recordCount = records.size,
                             createdAt = epochMillis(),
                         )
-                        val outcome = sendNew(unit, run)
-                        if (outcome == Outcome.REREAD) {
+                        val confirmOutcome = sendNew(unit, run)
+                        if (confirmOutcome == Outcome.REREAD) {
                             sendFull(type, window, key, records, capturedAt, run)
+                        } else {
+                            confirmOutcome
                         }
                     } else {
                         sendFull(type, window, key, records, capturedAt, run)
                     }
+                    // Fail closed: a rejected or retry-pending window/confirm never
+                    // drains Changes or advances the per-type cursor past its data.
+                    if (outcome != Outcome.DONE) return
                 }
             }
         }
         // Advance the per-type cursor only after durable window acceptance.
         if (run.authRejected || run.blocking == "request_conflict_identity" || run.blocking == "page_conflict") return
-        if (store.pendingForType(type).any { it.kind == "window" || it.kind == "page" || it.kind == "partial" }) return
+        // Fail closed: any pending unit of this type (window, page, partial, confirm,
+        // delete, failed, stop:*) is unaccepted work; never drain past it.
+        if (store.pendingForType(type).isNotEmpty()) return
         if (type in CHANGES_TYPES) drainDeletes(type, window, token, run)
     }
 
@@ -418,7 +425,7 @@ class Hc2SyncEngine(
         records: List<com.google.gson.JsonElement>,
         capturedAt: Instant,
         run: Run,
-    ) {
+    ): Outcome {
         val id = newId()
         val unit = Hc2PendingUnit(
             requestId = id,
@@ -432,7 +439,7 @@ class Hc2SyncEngine(
             recordCount = records.size,
             createdAt = epochMillis(),
         )
-        sendNew(unit, run)
+        return sendNew(unit, run)
     }
 
     private suspend fun sendPaged(
