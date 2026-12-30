@@ -206,6 +206,75 @@ class Hc2EngineTest {
     }
 
     @Test
+    fun permanentRejectionDoesNotAdvanceChangesCursor() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            drain = { _, _ -> ChangesDrain(listOf("night"), listOf("removed-1"), "t-2", false) },
+        )
+        val transport = FakeTransport()
+        transport.script = { obj, _ ->
+            if (obj.has("records") && obj.get("state").asString == "complete") {
+                SendResult.Permanent(422, "duplicate-conflict")
+            } else null
+        }
+        val report = engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("rejected_duplicate-conflict", report.blockingReason)
+        assertEquals("failed", report.units.single().state)
+        assertEquals("t-1", store.tokens["SleepSessionRecord"])
+        assertFalse(backend.events.contains("drain:SleepSessionRecord"))
+        assertTrue(store.pending.isEmpty())
+
+        // A later accepted retry advances only after durable acceptance.
+        transport.script = null
+        val resumed = engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("succeeded", resumed.overallStatus())
+        assertEquals(1, backend.events.count { it == "drain:SleepSessionRecord" })
+        assertEquals("t-2", store.tokens["SleepSessionRecord"])
+    }
+
+    @Test
+    fun retryableConfirmStaysPendingAndDoesNotAdvanceChangesCursor() = runBlocking {
+        val store = MemoryStore()
+        var drainCalls = 0
+        val backend = FakeBackend(
+            reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            drain = { _, token ->
+                drainCalls++
+                ChangesDrain(emptyList(), emptyList(), "$token-next", false)
+            },
+        )
+        val transport = FakeTransport()
+        engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("t-1-next", store.tokens["SleepSessionRecord"])
+        assertEquals(1, drainCalls)
+
+        transport.script = { obj, _ ->
+            if (obj.has("confirm")) SendResult.Retryable(503, "busy") else null
+        }
+        val second = engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("upload_retry_pending", second.blockingReason)
+        val pending = store.pending.values.single()
+        assertEquals("confirm", pending.kind)
+        assertEquals("t-1-next", store.tokens["SleepSessionRecord"])
+        assertEquals(1, drainCalls)
+
+        // Replaying the accepted pending confirm must not drain in the same run.
+        transport.script = null
+        val replay = engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("succeeded", replay.overallStatus())
+        assertTrue(store.pending.isEmpty())
+        assertEquals("t-1-next", store.tokens["SleepSessionRecord"])
+        assertEquals(1, drainCalls)
+
+        // With no unaccepted work left, the next run drains and advances.
+        val third = engine(backend, store, transport, ids()).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals("succeeded", third.overallStatus())
+        assertEquals("t-1-next-next", store.tokens["SleepSessionRecord"])
+        assertEquals(2, drainCalls)
+    }
+
+    @Test
     fun failedDeleteStaysPendingWithSameBodyAndCursorNotAdvanced() = runBlocking {
         val store = MemoryStore()
         val backend = FakeBackend(

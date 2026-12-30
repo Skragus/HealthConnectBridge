@@ -88,20 +88,21 @@ advance the last-good digest. The last delete batch of a drain carries the next
 Changes cursor, and that cursor is persisted only after durable acceptance of
 that batch; a drain with no deletions persists the drained next token
 immediately.
-*Known gap (separate ticket):* the guard before `drainDeletes` skips only
-`authorization_rejected`, `request_conflict_identity` and `page_conflict`
-blocking plus pending `window`/`page`/`partial` units. A permanently rejected
-(`rejected_*`) window, page or partial unit is already deleted from the spool
-at that point, and a retryable failed `confirm` leaves a pending `confirm` unit
-the guard does not check, so either path still runs the drain and can advance
-the Changes cursor to the next token without accepted window data. This is a
-tracked engine gap, not an intended property;
-`deletesUseChangesCursorAndAdvanceOnlyAfterAcceptance` currently covers only
-the accepted-delete happy path.
+The cursor mechanism is fail-closed: a permanently rejected (`rejected_*`)
+window or a retryable failed upload (including a pending `confirm`) surfaces
+its blocking state and leaves the per-type Changes cursor at its last accepted
+position. The guard before `drainDeletes` requires that the current window send
+path ended in durable acceptance and that no pending unit of that type remains,
+for any kind (not only `window`/`page`/`partial`), so the drain does not run
+past unaccepted work. A rejected or retry-pending window is re-read on a later
+run and the cursor advances only once that window or delete batch is accepted.
 *Evidence:* `Hc2EngineTest.completeThenCheapUnchangedConfirm`,
 `Hc2EngineTest.rereadRequiredClearsBaselineAndResendsFullWithFreshRequestId`,
 `Hc2EngineTest.largeWindowIsPagedWithPersistedPagesAndFinalDigest`,
 `Hc2EngineTest.failedUploadReplaysIdenticalRequestAfterRestart`,
+`Hc2EngineTest.deletesUseChangesCursorAndAdvanceOnlyAfterAcceptance`,
+`Hc2EngineTest.permanentRejectionDoesNotAdvanceChangesCursor`,
+`Hc2EngineTest.retryableConfirmStaysPendingAndDoesNotAdvanceChangesCursor`,
 `Hc2EngineTest.failedDeleteStaysPendingWithSameBodyAndCursorNotAdvanced`,
 `Hc2EngineTest.partialReadUsesActualSubrangeAndNeverAdvancesDigest`.
 
