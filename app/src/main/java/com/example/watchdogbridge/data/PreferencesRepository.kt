@@ -15,6 +15,7 @@ class PreferencesRepository(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_SETUP_COMPLETED = "setup_completed"
         private const val KEY_LAST_SYNC_RUN = "last_sync_run"
+        private const val KEY_REMOTE_PROGRESS = "hc2_remote_progress"
     }
 
     fun getDeviceId(): String {
@@ -65,4 +66,15 @@ class PreferencesRepository(context: Context) {
     }
 
     fun getLastSyncRun(): Long = sharedPreferences.getLong(KEY_LAST_SYNC_RUN, 0L)
+
+    /** Persisted resume progress for the open dated remote sync request. */
+    fun getRemoteProgress(): String? = sharedPreferences.getString(KEY_REMOTE_PROGRESS, null)
+
+    fun setRemoteProgress(raw: String) {
+        sharedPreferences.edit().putString(KEY_REMOTE_PROGRESS, raw).commit()
+    }
+
+    fun clearRemoteProgress() {
+        sharedPreferences.edit().remove(KEY_REMOTE_PROGRESS).commit()
+    }
 }

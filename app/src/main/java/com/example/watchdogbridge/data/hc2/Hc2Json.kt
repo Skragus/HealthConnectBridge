@@ -149,12 +149,20 @@ object Hc2Json {
         addProperty("endTime", window.endIso)
     }
 
-    /** Redacted remote-sync outcome for the Kernel control channel (counts/states only). */
+    /**
+     * Redacted remote-sync outcome for the Kernel control channel (counts/states only).
+     * Dated requests add the read date range and per-window `{start_date, end_date, count}`
+     * list; configured-lookback requests keep the original shape.
+     */
     fun outcome(
         report: SyncReport,
         unchanged: Boolean,
         blockingReason: String?,
         maxUnits: Int = 64,
+        readStartDate: String? = null,
+        readEndDate: String? = null,
+        windows: List<AckWindow>? = null,
+        receiptsOverride: List<String>? = null,
     ): JsonObject {
         val units = JsonArray()
         report.units.take(maxUnits).forEach { unit ->
@@ -170,7 +178,7 @@ object Hc2Json {
         val counts = JsonObject()
         report.counts.forEach { (key, value) -> counts.addProperty(key, value) }
         val receipts = JsonArray()
-        report.receipts.distinct().forEach { receipts.add(it) }
+        (receiptsOverride ?: report.receipts).distinct().take(256).forEach { receipts.add(it) }
         return JsonObject().apply {
             addProperty("read_started_at", iso(report.startedAt))
             addProperty("read_completed_at", iso(report.completedAt))
@@ -178,6 +186,21 @@ object Hc2Json {
             add("counts", counts)
             add("units", units)
             add("receipts", receipts)
+            if (readStartDate != null && readEndDate != null) {
+                addProperty("read_start_date", readStartDate)
+                addProperty("read_end_date", readEndDate)
+            }
+            if (windows != null && windows.isNotEmpty()) {
+                val array = JsonArray()
+                windows.forEach { window ->
+                    array.add(JsonObject().apply {
+                        addProperty("start_date", window.startDate)
+                        addProperty("end_date", window.endDate)
+                        addProperty("count", window.count)
+                    })
+                }
+                add("windows", array)
+            }
             if (blockingReason != null) addProperty("blocking_reason", blockingReason)
         }
     }

@@ -197,6 +197,25 @@ main push.
 *Evidence:* `ContractInvariantsTest.localCheckMatchesCiUnitTestStepAndNeedsNoSecrets`;
 run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 
+## 6. Remote-triggered sync control
+
+**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour.
+*Evidence:* `RemoteSyncTest.pollUrlReportsDatedTypesAndFullCapabilities`,
+`RemoteSyncTest.parsesDatedRequestAndForwardsEveryFieldIntoWorkerInput`,
+`RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
+`RemoteSyncTest.requestedTypesAreRestrictedToKnownRecordTypes`,
+`RemoteSyncTest.resumedRangeContinuesFromFirstUnfinishedWindowWithPersistedProgress`,
+`RemoteSyncTest.configuredLookbackRemoteRequestUsesLegacyAckWithoutDatedFields`,
+`RemoteSyncTest.datedRemoteAckAssemblesStatusAndReadRange`,
+`RemoteSyncTest.resultAckCarriesReadRangeAndExactWindowShape`,
+`RemoteSyncTest.retryableBlockingDefersRemoteAck`,
+`RemoteSyncTest.remoteDatesCapAtUtcTodayAndEnforceRangeBound`,
+`RemoteSyncTest.unsupportedRequestedTypesProduceClearBlockingReason`,
+`ScheduleMigrationTest.remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims`,
+`Hc2EngineTest.fullReadSkipsChecksumAndSendsAllRecords`,
+`Hc2EngineTest.restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates`,
+`Hc2EngineTest.completeThenCheapUnchangedConfirm`.
+
 ## Not part of this contract
 
 Release notes and one-time acceptance criteria for specific versions (for

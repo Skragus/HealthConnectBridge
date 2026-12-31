@@ -1,7 +1,7 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **4.0.0** (`versionCode 5`). See
+Current source version: **4.0.4** (`versionCode 9`). See
 [HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
 sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and

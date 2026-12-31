@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.*
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.example.watchdogbridge.network.RemoteSyncRequest
 import com.example.watchdogbridge.worker.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -53,5 +54,32 @@ class ScheduleMigrationTest {
         val remote = manager.getWorkInfosByTag("remote_sync").get().filter { !it.state.isFinished }
         assertEquals(1, remote.size)
         assertEquals(first, remote.single().id)
+    }
+
+    @Test fun remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        val manager = WorkManager.getInstance(context)
+        val request = RemoteSyncRequest(
+            id = "request-refresh",
+            claimToken = "claim-1",
+            lookback = "requested",
+            startDate = "2026-03-05",
+            endDate = "2026-03-05",
+            types = listOf("NutritionRecord"),
+        )
+        val first = WorkerUtil.enqueueRemote(context, request)
+        val duplicate = WorkerUtil.enqueueRemote(context, request)
+        assertEquals(first, duplicate)
+        val resumed = request.copy(claimToken = "claim-2", claimAttempt = 2, resumed = true)
+        val refreshed = WorkerUtil.enqueueRemote(context, resumed)
+        assertNotEquals(first, refreshed)
+        val oldInfo = manager.getWorkInfoById(first).get()
+        assertTrue(oldInfo == null || oldInfo.state == WorkInfo.State.CANCELLED)
+        val active = manager.getWorkInfosForUniqueWork("HealthConnectRemoteSync:request-refresh")
+            .get().filter { !it.state.isFinished }
+        assertEquals(1, active.size)
+        assertEquals(refreshed, active.single().id)
+        assertTrue(active.single().tags.contains("remote_claim:claim-2"))
     }
 }

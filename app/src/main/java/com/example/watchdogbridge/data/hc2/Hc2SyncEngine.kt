@@ -101,7 +101,12 @@ class Hc2SyncEngine(
 
     private fun epochMillis(): Long = now().toEpochMilli()
 
-    suspend fun sync(window: Window, types: List<String>, aggregateDays: List<Window>): SyncReport {
+    suspend fun sync(
+        window: Window,
+        types: List<String>,
+        aggregateDays: List<Window>,
+        fullRead: Boolean = false,
+    ): SyncReport {
         require(!window.end.isBefore(window.start)) { "invalid sync window" }
         val startedAt = now()
         val run = Run(startedAt)
@@ -109,6 +114,14 @@ class Hc2SyncEngine(
         val needsReread = mutableSetOf<String>()
         for (pending in store.allPending()) {
             if (run.authRejected) break
+            val allowed = pending.type in types ||
+                (pending.type == AGGREGATE_TYPE && aggregateDays.isNotEmpty())
+            if (!allowed) continue
+            if (fullRead && pending.kind == "confirm") {
+                // A full read resends records; an unaccepted digest confirm is dropped.
+                store.deletePending(pending.requestId)
+                continue
+            }
             replayedTypes.add(pending.type)
             when (deliver(pending, run)) {
                 Outcome.REREAD -> if (pending.kind == "confirm") needsReread.add(pending.type)
@@ -119,11 +132,11 @@ class Hc2SyncEngine(
         for (type in types) {
             if (run.authRejected) break
             if (type in replayedTypes && type !in needsReread) continue
-            syncRecordType(type, window, run, forceFresh = type in needsReread)
+            syncRecordType(type, window, run, forceFresh = fullRead || type in needsReread)
         }
         if (aggregateDays.isNotEmpty() && AGGREGATE_TYPE !in types) {
             val skip = AGGREGATE_TYPE in replayedTypes && AGGREGATE_TYPE !in needsReread
-            if (!skip) syncAggregates(aggregateDays, run)
+            if (!skip) syncAggregates(aggregateDays, run, forceFresh = fullRead)
         }
         val completedAt = now()
         return SyncReport(
@@ -545,7 +558,7 @@ class Hc2SyncEngine(
         }
     }
 
-    private suspend fun syncAggregates(days: List<Window>, run: Run) {
+    private suspend fun syncAggregates(days: List<Window>, run: Run, forceFresh: Boolean = false) {
         val granted = backend.grantedPermissions()
         if ("android.permission.health.READ_STEPS" !in granted) {
             handleStopState(
@@ -592,7 +605,7 @@ class Hc2SyncEngine(
                     val record = Hc2Json.aggregateRecord(aggregate.count, day)
                     val records = listOf<com.google.gson.JsonElement>(record)
                     val digest = CanonicalJson.windowDigest(records)
-                    if (previous?.lastGoodDigest == digest) {
+                    if (previous?.lastGoodDigest == digest && !forceFresh) {
                         val id = newId()
                         val unit = Hc2PendingUnit(
                             requestId = id,
