@@ -96,3 +96,44 @@ dedupe, existing pagination and update-manifest checks.
   WeightRecord and NutritionRecord (the domains needing deletion/late-edit
   evidence); other types are snapshot-only, cutting provider call volume and
   keeping long custom date-range backfills inside Health Connect rate limits.
+
+## 4.0.4 — dated, typed and full remote syncs with resume
+
+Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdogbridge`, same signing key and no new Health Connect permission.
+
+- **Capability reporting.** The 15-minute `RemoteSyncCheck` poll calls
+  `GET /v2/bridge/sync-requests/next?device=<id>&capabilities=date_range,record_types,full_read`.
+  Kernel only delivers a dated, typed or full request to a bridge that reported
+  the needed capability; older bridges keep receiving configured-lookback
+  requests.
+- **Dated, typed and full requests applied.** The claim's `start_date`/`end_date`
+  (inclusive, capped at UTC today, at most 3,660 days), `types` (restricted to
+  the bridge's declared Health Connect record types; `StepsAggregate` is only
+  read when `StepsRecord` is requested) and `full` flag are forwarded through
+  the worker input (`remote_start_date`, `remote_end_date`, `remote_types`,
+  `remote_full`, `remote_claim_attempt`, `remote_resumed`, `remote_lookback`).
+  With `full=true` the engine bypasses the stored window checksum and sends all
+  records for every window instead of a confirmation-only digest.
+- **Resume after interruption.** Completed dated windows are persisted after
+  each accepted window (`hc2_remote_progress` key, additive preferences; no
+  Room migration). A re-claimed request (`resumed: true`, `claim_attempt > 1`,
+  same request id) continues from the first unfinished window; progress and
+  receipts survive the 15-minute claim lease and a stopped one-time worker.
+- **Result ack.** A dated request's ack outcome includes `read_start_date` and
+  `read_end_date` (the range actually read, covering the requested range when
+  complete) plus `windows: [{start_date, end_date, count}]` (ascending,
+  non-overlapping, count = records read for the window), alongside the existing
+  redacted counts, units and Kernel receipt ids.
+- **Root cause of the 26 Dec backfill stall.** One-time WorkManager jobs have a
+  10-minute execution limit. The 26-type backfill finished ten 31-day windows
+  (1 Jan–6 Nov) in about 10 minutes and was stopped partway through the next
+  window before NutritionRecord was read, leaving 7 Nov–19 Dec unread; it sent
+  no ack and had no per-window resume, so any re-run restarted at 1 Jan and hit
+  the same limit. Per-window persisted progress plus requested-type/date
+  tracking lets a re-claimed request finish across attempts.
+- **Unchanged paths.** Configured-lookback six-hourly sync, the manual **Sync
+  History Now** button and legacy `/v1/ingest/daily` upload behave as before.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (52 tests) adds
+  capability URL, claim parsing and worker-input forwarding, configured-request
+  defaults, restricted types, full-read checksum bypass, persisted first-unfinished
+  window resume, and ack `read_start_date`/`read_end_date`/`windows` shape checks.

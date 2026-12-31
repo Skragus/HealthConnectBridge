@@ -28,7 +28,7 @@ class RemoteSyncCheckWorker(context: Context, params: WorkerParameters) : Corout
             is RemotePoll.None, is RemotePoll.Unauthorized -> Result.success()
             is RemotePoll.Retry -> Result.retry()
             is RemotePoll.Found -> {
-                WorkerUtil.enqueueRemote(applicationContext, poll.id, poll.claimToken)
+                WorkerUtil.enqueueRemote(applicationContext, poll.request)
                 Result.success()
             }
         }

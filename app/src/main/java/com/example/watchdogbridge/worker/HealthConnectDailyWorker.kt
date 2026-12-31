@@ -7,11 +7,13 @@ import androidx.work.WorkerParameters
 import com.example.watchdogbridge.data.HealthConnectRepository
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
+import com.example.watchdogbridge.data.hc2.resolveRequestedTypes
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.data.local.DailySyncState
 import com.example.watchdogbridge.data.model.DailyIngestRequest
 import com.example.watchdogbridge.data.model.Source
 import com.example.watchdogbridge.network.NetworkClient
+import com.example.watchdogbridge.network.RemoteSyncInput
 import com.example.watchdogbridge.util.DataHasher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -20,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 
 /**
@@ -41,14 +44,36 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         val repo = HealthConnectRepository(applicationContext)
         NetworkClient.initialize(applicationContext)
         val today = LocalDate.now()
-        val end = inputData.getString("end_date")?.let(LocalDate::parse) ?: today
-        val start = inputData.getString("start_date")?.let(LocalDate::parse)
-            ?: today.minusDays(inputData.getInt("days", prefs.getLookbackDays() - 1).toLong())
-        if (start > end || end > today || ChronoUnit.DAYS.between(start, end) > 3660) {
-            return@withLock Result.failure()
+        val remote = RemoteSyncInput.fromMap(inputData.keyValueMap)
+        val start: LocalDate
+        val end: LocalDate
+        val remoteStart = remote.startDate
+        val remoteEnd = remote.endDate
+        if (remote.requestId != null && (remoteStart != null || remoteEnd != null)) {
+            // Dated remote request: apply requested dates, capped at UTC today.
+            val parsedStart = remoteStart?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                ?: return@withLock Result.failure()
+            val parsedEnd = remoteEnd?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                ?: return@withLock Result.failure()
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val cappedEnd = if (parsedEnd > todayUtc) todayUtc else parsedEnd
+            if (parsedStart > cappedEnd ||
+                ChronoUnit.DAYS.between(parsedStart, cappedEnd) + 1 > 3660
+            ) {
+                return@withLock Result.failure()
+            }
+            start = parsedStart
+            end = cappedEnd
+        } else {
+            end = inputData.getString("end_date")?.let(LocalDate::parse) ?: today
+            start = inputData.getString("start_date")?.let(LocalDate::parse)
+                ?: today.minusDays(inputData.getInt("days", prefs.getLookbackDays() - 1).toLong())
+            if (start > end || end > today || ChronoUnit.DAYS.between(start, end) > 3660) {
+                return@withLock Result.failure()
+            }
         }
         if (prefs.isHc2Configured()) {
-            return@withLock runHc2(prefs, database, start, end)
+            return@withLock runHc2(prefs, database, start, end, remote)
         }
         if (prefs.getApiKey().isBlank()) return@withLock Result.retry()
         try {
@@ -101,16 +126,26 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         database: AppDatabase,
         start: LocalDate,
         end: LocalDate,
+        remote: RemoteSyncInput = RemoteSyncInput.fromMap(emptyMap()),
     ): Result {
         return try {
             val runner = Hc2SyncRunner(applicationContext, prefs, database)
             runner.flushPendingAcks()
-            val outcome = runner.run(start, end)
+            val types = resolveRequestedTypes(remote.types)
+            val outcome = runner.run(
+                startDate = start,
+                endDate = end,
+                zone = ZoneId.systemDefault(),
+                types = types,
+                fullRead = remote.full,
+                remoteRequestId = remote.requestId,
+                resumed = remote.resumed,
+            )
             val merged = outcome.merged()
-            val remoteId = inputData.getString("remote_request_id")
-            val claimToken = inputData.getString("remote_claim_token")
+            val remoteId = remote.requestId
+            val claimToken = remote.claimToken
             if (remoteId != null && claimToken != null) {
-                runner.reportRemote(remoteId, claimToken, merged)
+                runner.reportRemote(remoteId, claimToken, merged, outcome.range)
             }
             Log.i(
                 "Hc2Sync",

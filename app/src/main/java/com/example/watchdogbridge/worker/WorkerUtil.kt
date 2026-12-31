@@ -2,6 +2,8 @@ package com.example.watchdogbridge.worker
 
 import android.content.Context
 import androidx.work.*
+import com.example.watchdogbridge.network.RemoteSyncInput
+import com.example.watchdogbridge.network.RemoteSyncRequest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -71,24 +73,40 @@ object WorkerUtil {
         }
     }
 
+    /** Worker input carrying every claimed-request field (dated/types/full/resume). */
+    fun remoteInput(request: RemoteSyncRequest): Data {
+        val builder = Data.Builder()
+            .putString(RemoteSyncInput.KEY_REQUEST_ID, request.id)
+            .putString(RemoteSyncInput.KEY_CLAIM_TOKEN, request.claimToken)
+            .putString(RemoteSyncInput.KEY_LOOKBACK, request.lookback)
+            .putBoolean(RemoteSyncInput.KEY_FULL, request.full)
+            .putInt(RemoteSyncInput.KEY_CLAIM_ATTEMPT, request.claimAttempt)
+            .putBoolean(RemoteSyncInput.KEY_RESUMED, request.resumed)
+        request.startDate?.let { builder.putString(RemoteSyncInput.KEY_START_DATE, it) }
+        request.endDate?.let { builder.putString(RemoteSyncInput.KEY_END_DATE, it) }
+        request.types?.let { builder.putStringArray(RemoteSyncInput.KEY_TYPES, it.toTypedArray()) }
+        return builder.build()
+    }
+
     /** Hand a claimed remote request to the existing serialized sync worker. */
-    suspend fun enqueueRemote(context: Context, requestId: String, claimToken: String): java.util.UUID =
+    suspend fun enqueueRemote(context: Context, request: RemoteSyncRequest): java.util.UUID =
         scheduleMutex.withLock {
             withContext(Dispatchers.IO) {
                 val manager = WorkManager.getInstance(context)
-                val name = "HealthConnectRemoteSync:$requestId"
+                val name = "HealthConnectRemoteSync:${request.id}"
                 val pending = manager.getWorkInfosForUniqueWork(name).get().firstOrNull { !it.state.isFinished }
                 if (pending != null) return@withContext pending.id
-                val data = Data.Builder()
-                    .putString("remote_request_id", requestId)
-                    .putString("remote_claim_token", claimToken)
-                    .build()
-                val request = OneTimeWorkRequestBuilder<HealthConnectDailyWorker>()
+                val data = remoteInput(request)
+                val work = OneTimeWorkRequestBuilder<HealthConnectDailyWorker>()
                     .setInputData(data).addTag("remote_sync").build()
-                manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request).result.get()
-                request.id
+                manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, work).result.get()
+                work.id
             }
         }
+
+    /** Compatibility overload for callers that only have the request id and claim token. */
+    suspend fun enqueueRemote(context: Context, requestId: String, claimToken: String): java.util.UUID =
+        enqueueRemote(context, RemoteSyncRequest(id = requestId, claimToken = claimToken))
 
     suspend fun enqueueManual(context: Context, data: Data = Data.EMPTY): java.util.UUID = scheduleMutex.withLock {
         withContext(Dispatchers.IO) {

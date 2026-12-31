@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
 
 sealed class RemotePoll {
     data object None : RemotePoll()
-    data class Found(val id: String, val claimToken: String) : RemotePoll()
+    data class Found(val request: RemoteSyncRequest) : RemotePoll()
     data class Unauthorized(val status: Int) : RemotePoll()
     data object Retry : RemotePoll()
 }
@@ -43,6 +43,21 @@ class Hc2Api(
         .callTimeout(120, TimeUnit.SECONDS)
         .build()
     private val media = "application/json; charset=utf-8".toMediaType()
+
+    companion object {
+        const val NEXT_PATH = "v2/bridge/sync-requests/next"
+
+        /** Poll URL with the bridge's reported capability tokens (unknown tokens are ignored by Kernel). */
+        fun nextRequestUrl(
+            baseUrl: String,
+            device: String,
+            capabilities: String = RemoteSyncRequest.capabilityParam(),
+        ): String {
+            val root = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
+            return root + NEXT_PATH + "?device=" + URLEncoder.encode(device, "UTF-8") +
+                "&capabilities=" + URLEncoder.encode(capabilities, "UTF-8")
+        }
+    }
 
     private data class Reply(val status: Int, val text: String)
 
@@ -106,8 +121,7 @@ class Hc2Api(
     }
 
     suspend fun nextRequest(): RemotePoll = withContext(Dispatchers.IO) {
-        val url = root + "v2/bridge/sync-requests/next?device=" +
-            URLEncoder.encode(device(), "UTF-8")
+        val url = nextRequestUrl(root, device())
         val reply = try {
             call(url, null)
         } catch (error: IOException) {
@@ -115,13 +129,9 @@ class Hc2Api(
         }
         when (reply.status) {
             200 -> try {
-                val request = JsonParser.parseString(reply.text).asJsonObject.get("request")
-                if (request == null || request.isJsonNull) return@withContext RemotePoll.None
-                val obj = request.asJsonObject
-                RemotePoll.Found(
-                    id = obj.get("id").asString,
-                    claimToken = obj.get("claim_token").asString,
-                )
+                val request = RemoteSyncRequest.parsePoll(reply.text)
+                    ?: return@withContext RemotePoll.None
+                RemotePoll.Found(request)
             } catch (error: Exception) {
                 RemotePoll.Retry
             }

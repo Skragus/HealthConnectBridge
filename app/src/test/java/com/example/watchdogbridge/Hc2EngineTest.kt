@@ -160,6 +160,64 @@ class Hc2EngineTest {
     }
 
     @Test
+    fun fullReadSkipsChecksumAndSendsAllRecords() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))))
+        val transport = FakeTransport()
+        val iterator = ids()
+        engine(backend, store, transport, iterator).sync(window, listOf("SleepSessionRecord"), emptyList())
+        assertEquals(1, transport.sent.size)
+        val digest = store.windows.values.first().lastGoodDigest
+        assertNotNull(digest)
+
+        // With fullRead the matching stored checksum must not collapse to a confirm.
+        val full = engine(backend, store, transport, iterator).sync(
+            window, listOf("SleepSessionRecord"), emptyList(), fullRead = true
+        )
+        assertEquals("succeeded", full.overallStatus())
+        assertEquals(1, full.counts["complete"])
+        assertEquals(0, full.counts["unchanged"] ?: 0)
+        assertEquals(2, transport.sent.size)
+        val body = JsonParser.parseString(transport.sent.last()).asJsonObject
+        assertFalse(body.has("confirm"))
+        assertEquals("complete", body.get("state").asString)
+        assertEquals(1, body.getAsJsonArray("records").size())
+        assertEquals(digest, store.windows.values.first().lastGoodDigest)
+    }
+
+    @Test
+    fun restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates() = runBlocking {
+        val store = MemoryStore()
+        store.putPending(
+            Hc2PendingUnit(
+                requestId = "pending-weight",
+                type = "WeightRecord",
+                kind = "confirm",
+                windowKey = "WeightRecord|old|window",
+                bodyJson = "{}",
+                recordCount = 1,
+                createdAt = 1,
+            )
+        )
+        val backend = FakeBackend(
+            granted = setOf("android.permission.health.READ_NUTRITION"),
+            reads = mutableMapOf("NutritionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+        )
+        val transport = FakeTransport()
+        val report = engine(backend, store, transport, ids()).sync(
+            window, listOf("NutritionRecord"), emptyList(), fullRead = false
+        )
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals(listOf("read:NutritionRecord"), backend.events.filter { it.startsWith("read:") })
+        assertEquals(1, report.units.count { it.type == "NutritionRecord" })
+        assertTrue(report.units.none { it.type.startsWith("StepsAggregate") })
+        val body = JsonParser.parseString(transport.sent.single()).asJsonObject
+        assertEquals("NutritionRecord", body.get("type").asString)
+        // A pending unit of another type is not replayed for a restricted request.
+        assertEquals(setOf("pending-weight"), store.pending.keys)
+    }
+
+    @Test
     fun rereadRequiredClearsBaselineAndResendsFullWithFreshRequestId() = runBlocking {
         val store = MemoryStore()
         val backend = FakeBackend(reads = mutableMapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))))

@@ -8,17 +8,21 @@ import com.example.watchdogbridge.data.local.Hc2PendingAck
 import com.example.watchdogbridge.network.Hc2Api
 import com.example.watchdogbridge.network.RemoteAck
 import com.google.gson.JsonObject
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 
 /**
  * Runs the hc/2 pipeline for a bounded date range (split into <=31-day windows)
  * and reports durable results for remote sync requests on the Kernel channel.
+ * Dated remote requests persist per-window progress so a re-claimed range
+ * continues from the first unfinished window instead of restarting.
  */
 class Hc2SyncRunner(
     private val context: Context,
     private val prefs: PreferencesRepository,
     private val database: AppDatabase,
+    private val progressStore: RemoteProgressStore = PrefsRemoteProgressStore(prefs),
 ) {
     private val dao get() = database.hc2Dao()
     private val api get() = Hc2Api(
@@ -27,14 +31,25 @@ class Hc2SyncRunner(
         device = { prefs.getDeviceId() },
     )
 
+    data class RemoteRangeOutcome(
+        val requestedStartDate: String,
+        val requestedEndDate: String,
+        val readStartDate: String?,
+        val readEndDate: String?,
+        val windows: List<AckWindow>,
+        val complete: Boolean,
+        val receipts: List<String>,
+    )
+
     data class RunResult(
         val reports: List<SyncReport>,
         val needsRetry: Boolean,
         val authRejected: Boolean,
+        val range: RemoteRangeOutcome? = null,
     ) {
         fun merged(): SyncReport {
             if (reports.isEmpty()) {
-                val now = java.time.Instant.now()
+                val now = Instant.now()
                 return SyncReport(now, now, emptyList(), emptyMap(), false, "not_configured", emptyList())
             }
             if (reports.size == 1) return reports.first()
@@ -60,7 +75,35 @@ class Hc2SyncRunner(
         }
     }
 
-    suspend fun run(startDate: LocalDate, endDate: LocalDate, zone: ZoneId = ZoneId.systemDefault()): RunResult {
+    suspend fun run(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): RunResult = run(
+        startDate = startDate,
+        endDate = endDate,
+        zone = zone,
+        types = HC2_RECORD_TYPES,
+        fullRead = false,
+        remoteRequestId = null,
+        resumed = false,
+    )
+
+    /**
+     * Runs the configured-lookback/manual path unchanged when [remoteRequestId]
+     * is null. A dated remote request uses [RemoteRangeOrchestrator] so each
+     * completed window is persisted and a resumed claim starts at the first
+     * unfinished window.
+     */
+    suspend fun run(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        zone: ZoneId,
+        types: List<String>,
+        fullRead: Boolean,
+        remoteRequestId: String?,
+        resumed: Boolean,
+    ): RunResult {
         val backend = HealthConnectHc2Backend(context, prefs)
         val store = RoomHc2Store(dao)
         val transport = object : Hc2Transport {
@@ -68,6 +111,60 @@ class Hc2SyncRunner(
                 api.sendUnit(canonicalBody)
         }
         val engine = Hc2SyncEngine(backend, store, transport)
+        val includeAggregates = "StepsRecord" in types
+
+        if (remoteRequestId != null) {
+            val orchestrator = RemoteRangeOrchestrator(progressStore)
+            val outcome = orchestrator.run(remoteRequestId, startDate, endDate, resumed) { dayWindow ->
+                val chunkDates = generateSequence(dayWindow.start) { it.plusDays(1) }
+                    .takeWhile { it <= dayWindow.end }
+                    .toList()
+                val window = Window(
+                    dayWindow.start.atStartOfDay(zone).toInstant(),
+                    dayWindow.end.plusDays(1).atStartOfDay(zone).toInstant(),
+                )
+                val days = if (includeAggregates) {
+                    chunkDates.map {
+                        Window(it.atStartOfDay(zone).toInstant(), it.plusDays(1).atStartOfDay(zone).toInstant())
+                    }
+                } else {
+                    emptyList()
+                }
+                engine.sync(window, types, days, fullRead)
+            }
+            var reports = outcome.reports
+            if (reports.isEmpty() && outcome.complete && outcome.windows.isNotEmpty()) {
+                // All windows finished on an earlier attempt; replay durable
+                // coverage/receipts so the ack can still prove the full range.
+                val at = Instant.now()
+                reports = listOf(
+                    SyncReport(
+                        startedAt = at,
+                        completedAt = at,
+                        units = emptyList(),
+                        counts = sortedMapOf("complete" to outcome.windows.size),
+                        authRejected = false,
+                        blockingReason = null,
+                        receipts = outcome.receipts,
+                    )
+                )
+            }
+            return RunResult(
+                reports = reports,
+                needsRetry = outcome.needsRetry,
+                authRejected = outcome.authRejected,
+                range = RemoteRangeOutcome(
+                    requestedStartDate = outcome.requestedStartDate,
+                    requestedEndDate = outcome.requestedEndDate,
+                    readStartDate = outcome.readStartDate,
+                    readEndDate = outcome.readEndDate,
+                    windows = outcome.windows,
+                    complete = outcome.complete,
+                    receipts = outcome.receipts,
+                ),
+            )
+        }
+
         val dates = generateSequence(startDate) { it.plusDays(1) }.takeWhile { it <= endDate }.toList()
         val reports = mutableListOf<SyncReport>()
         var needsRetry = false
@@ -76,10 +173,14 @@ class Hc2SyncRunner(
                 chunk.first().atStartOfDay(zone).toInstant(),
                 chunk.last().plusDays(1).atStartOfDay(zone).toInstant(),
             )
-            val days = chunk.map {
-                Window(it.atStartOfDay(zone).toInstant(), it.plusDays(1).atStartOfDay(zone).toInstant())
+            val days = if (includeAggregates) {
+                chunk.map {
+                    Window(it.atStartOfDay(zone).toInstant(), it.plusDays(1).atStartOfDay(zone).toInstant())
+                }
+            } else {
+                emptyList()
             }
-            val report = engine.sync(window, HC2_RECORD_TYPES, days)
+            val report = engine.sync(window, types, days, fullRead)
             reports.add(report)
             if (report.blockingReason == "upload_retry_pending" || report.blockingReason == "too_many_records") {
                 needsRetry = true
@@ -90,20 +191,54 @@ class Hc2SyncRunner(
     }
 
     /** Report the claimed remote request outcome; persists the ACK before sending. */
-    suspend fun reportRemote(requestId: String, claimToken: String, merged: SyncReport) {
-        val status = merged.overallStatus()
-        val unchanged = merged.unchangedOnly() ||
-            ((merged.counts["unchanged"] ?: 0) > 0 && (merged.counts["complete"] ?: 0) == 0)
-        val blocking = if (status == "succeeded") {
-            null
+    suspend fun reportRemote(
+        requestId: String,
+        claimToken: String,
+        merged: SyncReport,
+        range: RemoteRangeOutcome? = null,
+    ) {
+        val status: String
+        val blocking: String?
+        if (range == null) {
+            status = merged.overallStatus()
+            blocking = if (status == "succeeded") {
+                null
+            } else {
+                merged.blockingReason ?: when {
+                    merged.authRejected -> "authorization_rejected"
+                    (merged.counts["failed"] ?: 0) > 0 -> "units_failed"
+                    else -> "sync_incomplete"
+                }
+            }
         } else {
-            merged.blockingReason ?: when {
+            val failedUnits = (merged.counts["failed"] ?: 0) + (merged.counts["partial"] ?: 0)
+            val allReceipts = (range.receipts + merged.receipts).distinct()
+            blocking = when {
                 merged.authRejected -> "authorization_rejected"
-                (merged.counts["failed"] ?: 0) > 0 -> "units_failed"
-                else -> "sync_incomplete"
+                merged.blockingReason != null -> merged.blockingReason
+                !range.complete -> "sync_incomplete"
+                failedUnits > 0 -> "units_failed"
+                allReceipts.isEmpty() -> "no_receipts"
+                else -> null
+            }
+            status = when {
+                blocking == null -> "succeeded"
+                allReceipts.isNotEmpty() -> "partial"
+                else -> "failed"
             }
         }
-        val outcome = Hc2Json.outcome(merged, unchanged, blocking)
+        val unchanged = merged.unchangedOnly() ||
+            ((merged.counts["unchanged"] ?: 0) > 0 && (merged.counts["complete"] ?: 0) == 0)
+        val outcomeReceipts = if (range == null) null else (range.receipts + merged.receipts).distinct()
+        val outcome = Hc2Json.outcome(
+            report = merged,
+            unchanged = unchanged,
+            blockingReason = blocking,
+            readStartDate = range?.readStartDate,
+            readEndDate = range?.readEndDate,
+            windows = range?.windows,
+            receiptsOverride = outcomeReceipts,
+        )
         val body = JsonObject().apply {
             addProperty("device", prefs.getDeviceId())
             addProperty("claim_token", claimToken)
@@ -120,6 +255,7 @@ class Hc2SyncRunner(
             )
         )
         flushPendingAcks()
+        if (range != null && status == "succeeded") progressStore.clear()
     }
 
     suspend fun flushPendingAcks() {
