@@ -3,6 +3,8 @@ package com.example.watchdogbridge.network
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 
 /**
  * A claimed Kernel remote sync request. Dated requests carry start/end dates,
@@ -74,6 +76,9 @@ data class RemoteSyncInput(
     val claimAttempt: Int,
     val resumed: Boolean,
 ) {
+    /** True only for an actually dated remote request; configured lookback stays on the legacy path. */
+    fun isDated(): Boolean = lookback == "requested" || startDate != null || endDate != null
+
     companion object {
         const val KEY_REQUEST_ID = "remote_request_id"
         const val KEY_CLAIM_TOKEN = "remote_claim_token"
@@ -117,6 +122,27 @@ data class RemoteSyncInput(
                 claimAttempt = values[KEY_CLAIM_ATTEMPT] as? Int ?: 1,
                 resumed = values[KEY_RESUMED] as? Boolean ?: false,
             )
+        }
+    }
+}
+
+/** Resolved inclusive date range for a dated remote request, capped at UTC today. */
+sealed class RemoteDateRange {
+    data class Ok(val start: LocalDate, val end: LocalDate) : RemoteDateRange()
+    data object Invalid : RemoteDateRange()
+
+    companion object {
+        const val MAX_RANGE_DAYS = 3660L
+
+        fun resolve(startDate: String?, endDate: String?, todayUtc: LocalDate): RemoteDateRange {
+            if (startDate == null || endDate == null) return Invalid
+            val start = runCatching { LocalDate.parse(startDate) }.getOrNull() ?: return Invalid
+            val end = runCatching { LocalDate.parse(endDate) }.getOrNull() ?: return Invalid
+            if (start > end) return Invalid
+            val cappedEnd = if (end > todayUtc) todayUtc else end
+            if (start > cappedEnd) return Invalid
+            if (ChronoUnit.DAYS.between(start, cappedEnd) + 1 > MAX_RANGE_DAYS) return Invalid
+            return Ok(start, cappedEnd)
         }
     }
 }

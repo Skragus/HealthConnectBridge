@@ -205,7 +205,13 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 `RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
 `RemoteSyncTest.requestedTypesAreRestrictedToKnownRecordTypes`,
 `RemoteSyncTest.resumedRangeContinuesFromFirstUnfinishedWindowWithPersistedProgress`,
+`RemoteSyncTest.configuredLookbackRemoteRequestUsesLegacyAckWithoutDatedFields`,
+`RemoteSyncTest.datedRemoteAckAssemblesStatusAndReadRange`,
 `RemoteSyncTest.resultAckCarriesReadRangeAndExactWindowShape`,
+`RemoteSyncTest.retryableBlockingDefersRemoteAck`,
+`RemoteSyncTest.remoteDatesCapAtUtcTodayAndEnforceRangeBound`,
+`RemoteSyncTest.unsupportedRequestedTypesProduceClearBlockingReason`,
+`ScheduleMigrationTest.remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims`,
 `Hc2EngineTest.fullReadSkipsChecksumAndSendsAllRecords`,
 `Hc2EngineTest.restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates`,
 `Hc2EngineTest.completeThenCheapUnchangedConfirm`.

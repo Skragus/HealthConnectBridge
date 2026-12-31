@@ -94,12 +94,19 @@ object WorkerUtil {
             withContext(Dispatchers.IO) {
                 val manager = WorkManager.getInstance(context)
                 val name = "HealthConnectRemoteSync:${request.id}"
+                val tokenTag = "remote_claim:${request.claimToken}"
                 val pending = manager.getWorkInfosForUniqueWork(name).get().firstOrNull { !it.state.isFinished }
-                if (pending != null) return@withContext pending.id
+                if (pending != null && tokenTag in pending.tags) return@withContext pending.id
                 val data = remoteInput(request)
                 val work = OneTimeWorkRequestBuilder<HealthConnectDailyWorker>()
-                    .setInputData(data).addTag("remote_sync").build()
-                manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, work).result.get()
+                    .setInputData(data)
+                    .addTag("remote_sync")
+                    .addTag(tokenTag)
+                    .build()
+                // A refreshed claim token replaces unfinished work for the same request;
+                // identical request id + claim token still dedupes via the tag check above.
+                val policy = if (pending != null) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+                manager.enqueueUniqueWork(name, policy, work).result.get()
                 work.id
             }
         }

@@ -133,7 +133,15 @@ Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdog
   tracking lets a re-claimed request finish across attempts.
 - **Unchanged paths.** Configured-lookback six-hourly sync, the manual **Sync
   History Now** button and legacy `/v1/ingest/daily` upload behave as before.
-- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (52 tests) adds
+- **Retry, unsupported types and progress.** Retryable upload blocks
+  (`upload_retry_pending`, `too_many_records`) defer the remote ack until the
+  WorkManager retry instead of sending a terminal body; requested types matching
+  no supported record type report `blocking_reason: "unsupported_types"`; a
+  refreshed claim token replaces unfinished one-time work for the same request
+  id; terminal dated acks clear `hc2_remote_progress`.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (58 tests) adds
   capability URL, claim parsing and worker-input forwarding, configured-request
-  defaults, restricted types, full-read checksum bypass, persisted first-unfinished
-  window resume, and ack `read_start_date`/`read_end_date`/`windows` shape checks.
+  defaults and legacy ack shape, restricted types, full-read checksum bypass,
+  persisted first-unfinished window resume, UTC-today/3660-day date bounds,
+  deferred retryable ack, unsupported-type blocking, claim-token refresh, and
+  ack `read_start_date`/`read_end_date`/`windows` shape/status assembly checks.

@@ -148,33 +148,42 @@ class RemoteRangeOrchestrator(
         val receipts = (if (sameRequest) stored.receipts else emptyList()).toMutableList()
         val completed = prior.toMutableList()
         val firstUnfinished = firstUnfinishedWindowIndex(planned, completed)
+        val doneKeys = completed.map { it.startDate to it.endDate }.toMutableSet()
         val reports = mutableListOf<SyncReport>()
         var needsRetry = false
         var authRejected = false
-        var complete = firstUnfinished >= planned.size
         // A resumed claim (or a repeated claim of the same request after an
         // interrupted worker) starts at the first unfinished window.
         val startIndex = if (resumed || sameRequest) firstUnfinished else 0
         for (index in startIndex until planned.size) {
             val dayWindow = planned[index]
+            val key = dayWindow.startDate to dayWindow.endDate
+            if (key in doneKeys) continue
             val report = runWindow(dayWindow)
             reports.add(report)
-            if (report.authRejected) authRejected = true
+            if (report.authRejected) {
+                authRejected = true
+                break
+            }
             val unfinished = report.blockingReason != null ||
                 (report.counts["failed"] ?: 0) > 0 ||
                 (report.counts["partial"] ?: 0) > 0
             if (report.blockingReason == "upload_retry_pending" || report.blockingReason == "too_many_records") {
                 needsRetry = true
             }
-            if (authRejected || unfinished) {
-                complete = false
-                break
+            if (unfinished) {
+                // Keep reading later windows like the configured loop; this
+                // window stays unfinished and resumes first on the next claim.
+                continue
             }
             val count = report.units.filter { it.type != AGGREGATE_TYPE }.sumOf { it.count }
             completed.add(AckWindow(dayWindow.startDate, dayWindow.endDate, count))
             report.receipts.forEach { receipts.add(it) }
+            doneKeys.add(key)
             progressStore.save(RemoteProgress(requestId, completed.toList(), receipts.distinct()))
-            if (index == planned.lastIndex) complete = true
+        }
+        val complete = planned.isNotEmpty() && planned.all {
+            (it.startDate to it.endDate) in doneKeys
         }
         val ordered = completed.sortedBy { it.startDate }
         return Outcome(
