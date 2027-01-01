@@ -137,12 +137,16 @@ class ContractInvariantsTest {
         assertTrue(database.contains("MIGRATION_1_2"))
         assertTrue(database.contains("MIGRATION_2_3"))
         assertTrue(database.contains("MIGRATION_3_4"))
-        assertTrue("database builder must wire additive migrations 1->2, 2->3 and 3->4",
-            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"))
+        assertTrue(database.contains("MIGRATION_4_5"))
+        assertTrue("database builder must wire additive migrations 1->2, 2->3, 3->4 and 4->5",
+            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)"))
         assertTrue("v2->v3 must only add the bounded read spool table",
             database.contains("hc2_read_spool"))
         assertTrue("v3->v4 must only add the opt-in export queue tables",
             database.contains("hc2_export_queue") && database.contains("hc2_exported_record"))
+        assertTrue("v4->v5 must only add the opt-in activity tables",
+            database.contains("activity_spool") && database.contains("activity_window") &&
+                database.contains("activity_excluded_package") && database.contains("activity_state"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
@@ -192,6 +196,75 @@ class ContractInvariantsTest {
         assertTrue(backend.contains("kclass == NutritionRecord::class"))
         val engine = repoFile("app/src/main/java/com/example/watchdogbridge/data/hc2/Hc2SyncEngine.kt")
         assertTrue("hc/2 delete drain must filter own exported record ids", engine.contains("ownedRecordFilter"))
+    }
+
+    @Test
+    fun activityCollectionIsOptInPrivacyFilteredAndIndependentOfHealthSync() {
+        val prefs = repoFile("app/src/main/java/com/example/watchdogbridge/data/PreferencesRepository.kt")
+        assertTrue("activity switch must default OFF (owner consent)",
+            prefs.contains("getBoolean(KEY_ACTIVITY_ENABLED, false)"))
+        assertTrue("dedicated activity credential must be stored separately from api_key_v2",
+            prefs.contains("KEY_ACTIVITY_API_KEY = \"api_key_activity\""))
+        assertTrue("activity status line must stay counts/state only",
+            prefs.contains("pending batches:") && prefs.contains("stalled:"))
+
+        val api = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityApi.kt")
+        assertTrue(api.contains("X-API-Key"))
+        assertTrue(api.contains("v1/ingest/device-activity"))
+        assertTrue("parser must treat suppressed batches as terminal",
+            api.contains("ActivityPostResult.Suppressed"))
+        assertFalse("activity transport must not log payloads or credentials", api.contains("Log."))
+
+        val runner = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityCollectRunner.kt")
+        assertTrue("cursor advances only when every spooled batch was acknowledged",
+            runner.contains("spooledIds.all { it in drain.ackedIds }"))
+        assertTrue("cursor advance requires stored/replay acknowledgement",
+            runner.contains("drain.status == \"ok\""))
+        assertTrue("48-hour overlap is re-read", runner.contains("OVERLAP_MS"))
+        assertTrue("suppressed batches are dropped terminally", runner.contains("ActivityPostResult.Suppressed"))
+        assertTrue("read-only states never advance the cursor",
+            runner.contains("it.state == \"complete\" || it.state == \"expired\""))
+        assertTrue("off switch makes no store/provider/network call first", runner.contains("if (!enabled) return ActivityRunStatus(status = \"disabled\")"))
+
+        val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/ActivityCollectWorker.kt")
+        assertTrue(worker.contains("if (!prefs.isActivityCollectionEnabled())"))
+        assertTrue(worker.contains("prefs.getActivityApiKey().isBlank()"))
+        assertFalse("activity worker must not share the health sync mutex/code path",
+            worker.contains("syncMutex") || worker.contains("runHc2(") || worker.contains("Hc2SyncRunner"))
+
+        val healthWorker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
+        assertFalse("health sync must never reference activity collection",
+            healthWorker.contains("ActivityCollect") || healthWorker.contains("data.activity"))
+
+        val workerUtil = repoFile("app/src/main/java/com/example/watchdogbridge/worker/WorkerUtil.kt")
+        assertTrue(workerUtil.contains("ACTIVITY_PERIODIC_NAME = \"ActivityCollect\""))
+        assertTrue("activity job is a separate six-hour periodic job",
+            workerUtil.contains("PeriodicWorkRequestBuilder<ActivityCollectWorker>(6, TimeUnit.HOURS"))
+        assertTrue("reboot/upgrade reconciliation keeps one activity job",
+            workerUtil.contains("enqueueUniquePeriodicWork(ACTIVITY_PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)"))
+        assertTrue(workerUtil.contains("setRequiresBatteryNotLow(true)"))
+        assertTrue(workerUtil.contains("BackoffPolicy.EXPONENTIAL"))
+        assertTrue("activity scheduling never goes through the health mutex",
+            workerUtil.contains("fun scheduleActivityCollection(") && workerUtil.contains("fun enqueueActivityNow("))
+
+        val ui = repoFile("app/src/main/java/com/example/watchdogbridge/MainActivity.kt")
+        assertTrue(ui.contains("Android Activity History"))
+        assertTrue(ui.contains("Settings.ACTION_USAGE_ACCESS_SETTINGS"))
+        assertTrue(ui.contains("isActivityCollectionEnabled()"))
+        assertTrue(ui.contains("normalizeApp("))
+
+        val manifest = repoFile("app/src/main/AndroidManifest.xml")
+        assertFalse("no AccessibilityService may be declared",
+            manifest.contains("AccessibilityService") || manifest.contains("BIND_ACCESSIBILITY_SERVICE") ||
+                manifest.contains("accessibilityservice"))
+        assertFalse("activity collection adds no content/usage permission beyond Usage Access settings",
+            manifest.contains("PACKAGE_USAGE_STATS") || manifest.contains("BIND_NOTIFICATION_LISTENER_SERVICE"))
+
+        val readme = repoFile("docs/ACTIVITY_COLLECTION.md")
+        assertTrue(readme.contains("device.activity/1"))
+        assertTrue(readme.contains("48"))
+        assertTrue(readme.contains("expired"))
+        assertTrue(readme.contains("Accessibility"))
     }
 
     @Test
