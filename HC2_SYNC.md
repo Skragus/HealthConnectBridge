@@ -230,7 +230,12 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   advanced, no zero/empty and no deletion records are emitted (C1). The result
   ack is terminal and its `blocking_reason` names every failing type with its
   failing-unit count: `failed_types=HeartRateRecord:1,...` (dated and
-  configured-lookback acks), so Kernel does not re-claim the request forever.
+  configured-lookback acks, including the engine's error-report paths), so
+  Kernel does not re-claim the request forever. A dated window with any
+  failing-state unit (including `permission_denied`/`history_limited` stop
+  states with no stored data) stays unfinished in persisted progress; it is
+  re-read on resume and cannot turn into a skipped completed window or a
+  succeeded ack.
 - **Worker Throwable and cancellation handling.** `HealthConnectDailyWorker`
   catches `Throwable` (rethrowing `CancellationException`). An Error persists a
   terminal failure ack (`blocking_reason: worker_error:<SimpleName>`, flushed
@@ -244,8 +249,8 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   existing `hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`,
   `hc2_pending_ack` and `daily_sync_state` row survives with no destructive
   fallback.
-- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (77 tests at 4.0.7;
-  69 before, 8 added): a 31-day/40,000-record HeartRate stream proving bounded
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (78 tests at 4.0.7;
+  69 before, 9 added): a 31-day/40,000-record HeartRate stream proving bounded
   pages, incremental spool persistence, one-at-a-time page bodies and pending
   replay (40 pages, 40 receipts, unchanged window digest); an interrupted
   page-body persist (CancellationException mid-persist) cleaning partial pages
@@ -253,6 +258,8 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   being dropped/re-read rather than counted complete or acked success;
   per-type failure isolation
   (Throwable/NoData/permission-denied) with named `failed_types` reason; a
+  dated window with a stop-state failure staying unfinished with a resumed
+  claim never acking succeeded; a
   dated worker request with one unreadable type producing a terminal partial
   ack; worker cancellation persisting a `worker_cancelled` ack; worker Error
   producing a `worker_error` failure ack without retry; and a v2 -> v3 additive

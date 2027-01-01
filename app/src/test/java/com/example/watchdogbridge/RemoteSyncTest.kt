@@ -25,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -442,5 +443,90 @@ class RemoteSyncTest {
         val json = JsonParser.parseString(progress.toJson()).asJsonObject
         val window = json.getAsJsonArray("windows").single().asJsonObject
         assertEquals(setOf("start_date", "end_date", "count"), window.keySet())
+    }
+
+    @Test
+    fun datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed() = runBlocking {
+        val start = LocalDate.parse("2026-01-01")
+        val end = LocalDate.parse("2026-02-10")
+        val planned = planDayWindows(start, end)
+        assertEquals(2, planned.size)
+        for (state in listOf("permission_denied", "history_limited")) {
+            val store = MemoryProgressStore()
+            val orchestrator = RemoteRangeOrchestrator(store)
+            val at = Instant.parse("2026-03-06T03:00:00Z")
+            fun stopReport(): SyncReport = SyncReport(
+                startedAt = at,
+                completedAt = at,
+                units = listOf(UnitSummary("SleepSessionRecord", state, 0, "stop-receipt-$state", false)),
+                counts = sortedMapOf("units" to 1, state to 1, "records_stored" to 0, "records_unchanged" to 0),
+                authRejected = false,
+                blockingReason = null,
+                receipts = listOf("stop-receipt-$state"),
+            )
+            val firstCalls = mutableListOf<String>()
+            val first = orchestrator.run("req-stop-$state", start, end, resumed = false) { window ->
+                firstCalls.add(window.startDate)
+                if (window.startDate == planned[0].startDate) stopReport() else report(count = 4)
+            }
+            assertEquals(planned.map { it.startDate }, firstCalls)
+            assertFalse(first.complete)
+            assertEquals(1, first.windows.size)
+            assertEquals(planned[1].startDate, first.windows.single().startDate)
+            val persisted = RemoteProgress.parse(store.raw)
+            assertEquals(1, persisted.windows.size)
+            assertEquals(planned[1].startDate, persisted.windows.single().startDate)
+            assertEquals(
+                "a $state window must stay unfinished, not be marked complete",
+                0,
+                firstUnfinishedWindowIndex(planned, persisted.windows),
+            )
+
+            val firstRun = Hc2SyncRunner.RunResult(
+                reports = first.reports,
+                needsRetry = first.needsRetry,
+                authRejected = first.authRejected,
+                range = Hc2SyncRunner.RemoteRangeOutcome(
+                    requestedStartDate = first.requestedStartDate,
+                    requestedEndDate = first.requestedEndDate,
+                    readStartDate = first.readStartDate,
+                    readEndDate = first.readEndDate,
+                    windows = first.windows,
+                    complete = first.complete,
+                    receipts = first.receipts,
+                ),
+            )
+            val firstAck = Hc2SyncRunner.buildRemoteAck("phone-1", "tok-1", firstRun.merged(), firstRun.range)
+            assertEquals("partial", firstAck.status)
+            assertEquals("failed_types=SleepSessionRecord:1", firstAck.blockingReason)
+
+            // A resumed claim must re-read the unfinished stop-state window, never
+            // skip it as "completed" and ack succeeded.
+            val resumedCalls = mutableListOf<String>()
+            val resumed = orchestrator.run("req-stop-$state", start, end, resumed = true) { window ->
+                resumedCalls.add(window.startDate)
+                stopReport()
+            }
+            assertEquals(listOf(planned[0].startDate), resumedCalls)
+            assertFalse(resumed.complete)
+            assertEquals(1, resumed.windows.size)
+            val resumedRun = Hc2SyncRunner.RunResult(
+                reports = resumed.reports,
+                needsRetry = resumed.needsRetry,
+                authRejected = resumed.authRejected,
+                range = Hc2SyncRunner.RemoteRangeOutcome(
+                    requestedStartDate = resumed.requestedStartDate,
+                    requestedEndDate = resumed.requestedEndDate,
+                    readStartDate = resumed.readStartDate,
+                    readEndDate = resumed.readEndDate,
+                    windows = resumed.windows,
+                    complete = resumed.complete,
+                    receipts = resumed.receipts,
+                ),
+            )
+            val resumedAck = Hc2SyncRunner.buildRemoteAck("phone-1", "tok-2", resumedRun.merged(), resumedRun.range)
+            assertNotEquals("succeeded", resumedAck.status)
+            assertEquals("failed_types=SleepSessionRecord:1", resumedAck.blockingReason)
+        }
     }
 }

@@ -223,12 +223,13 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 
 ## 6. Remote-triggered sync control
 
-**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
+**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range; a window with any failing unit (`SyncReport.FAILURE_STATES`: failed, partial, permission_denied, history_limited, unavailable, disabled) stays unfinished in persisted progress and is re-read on resume instead of being skipped. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
 *Evidence:* `RemoteSyncTest.pollUrlReportsDatedTypesAndFullCapabilities`,
 `RemoteSyncTest.parsesDatedRequestAndForwardsEveryFieldIntoWorkerInput`,
 `RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
 `RemoteSyncTest.requestedTypesAreRestrictedToKnownRecordTypes`,
 `RemoteSyncTest.resumedRangeContinuesFromFirstUnfinishedWindowWithPersistedProgress`,
+`RemoteSyncTest.datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed`,
 `RemoteSyncTest.configuredLookbackRemoteRequestUsesLegacyAckWithoutDatedFields`,
 `RemoteSyncTest.datedRemoteAckAssemblesStatusAndReadRange`,
 `RemoteSyncTest.resultAckCarriesReadRangeAndExactWindowShape`,
@@ -268,6 +269,7 @@ ack (`worker_cancelled`) that the next worker start flushes.
 `Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
 `Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
 `Hc2EngineTest.unreadableTypeIsReportedFailedWhileOtherTypesComplete`,
+`RemoteSyncTest.datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed`,
 `RemoteSyncDispatchTest.datedRequestWithUnreadableTypeAcksTerminalFailureNamingType`,
 `RemoteSyncDispatchTest.workerCancellationPersistsTerminalRemoteAck`,
 `RemoteSyncDispatchTest.workerErrorPersistsTerminalRemoteAckWithoutRetryLoop`.

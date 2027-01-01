@@ -101,6 +101,15 @@ class Hc2SyncEngine(
             put("records_stored", recordsStored)
             put("records_unchanged", recordsUnchanged)
         }
+
+        /** C12-shaped blocking reason from the failing units recorded so far. */
+        fun failedTypesReason(): String? {
+            val failing = units.filter { it.state in SyncReport.FAILURE_STATES }
+                .groupingBy { it.type }.eachCount()
+                .toSortedMap()
+            if (failing.isEmpty()) return null
+            return "failed_types=" + failing.entries.joinToString(",") { "${it.key}:${it.value}" }
+        }
     }
 
     private fun windowKey(type: String, window: Window): String =
@@ -192,7 +201,9 @@ class Hc2SyncEngine(
                 throw cancelled
             } catch (error: Throwable) {
                 run.record(UnitSummary(pending.type, "failed", pending.recordCount, null, false))
-                if (run.blocking == null) run.blocking = "type_failed:${pending.type}"
+                if (run.blocking == null) {
+                    run.blocking = run.failedTypesReason() ?: "failed_types=${pending.type}:1"
+                }
                 Outcome.STOP_TYPE
             }
             when (outcome) {
@@ -774,7 +785,7 @@ class Hc2SyncEngine(
             )
             val outcome = sendNew(unit, run)
             if (outcome != Outcome.DONE && run.blocking == null) {
-                run.blocking = "type_failed:$type"
+                run.blocking = run.failedTypesReason() ?: "failed_types=$type:1"
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -797,7 +808,9 @@ class Hc2SyncEngine(
             } catch (storageError: Throwable) {
                 if (storageError is CancellationException) throw storageError
             }
-            if (run.blocking == null) run.blocking = "type_failed:$type"
+            if (run.blocking == null) {
+                run.blocking = run.failedTypesReason() ?: "failed_types=$type:1"
+            }
         }
     }
 
