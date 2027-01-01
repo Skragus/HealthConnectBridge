@@ -13,6 +13,9 @@ object WorkerUtil {
     const val PERIODIC_NAME = "HealthConnectDailySync"
     const val UPDATE_PERIODIC_NAME = "UpdateCheck"
     const val REMOTE_CHECK_NAME = "RemoteSyncCheck"
+    /** Separate unique periodic work for Android activity history; never shares the health mutex. */
+    const val ACTIVITY_PERIODIC_NAME = "ActivityCollect"
+    const val ACTIVITY_MANUAL_NAME = "ActivityCollectNow"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val scheduleMutex = Mutex()
     val retiredNames = listOf("HealthConnectIntradaySync")
@@ -52,7 +55,46 @@ object WorkerUtil {
                 .build()
             // Stable name and UPDATE preserve one periodic job across upgrades/restarts.
             manager.enqueueUniquePeriodicWork(PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request).result.get()
+            enqueueActivityPeriodic(manager)
         }
+    }
+
+    /**
+     * Separate six-hour activity-history job with its own unique name, upload
+     * constraints and backoff. UPDATE keeps exactly one job across reboot and
+     * app upgrade; it never shares the health worker's name, mutex or code path.
+     */
+    private fun enqueueActivityPeriodic(manager: WorkManager) {
+        val request = PeriodicWorkRequestBuilder<ActivityCollectWorker>(6, TimeUnit.HOURS,
+            30, TimeUnit.MINUTES)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
+            .addTag("activity_collection")
+            .build()
+        manager.enqueueUniquePeriodicWork(ACTIVITY_PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request).result.get()
+    }
+
+    /** Ensures the activity-history periodic job exists without reconciling health work. */
+    fun scheduleActivityCollection(context: Context) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                enqueueActivityPeriodic(WorkManager.getInstance(context))
+            }
+        }
+    }
+
+    /** Optional manual "Collect now" run; independent of health manual/remote work. */
+    suspend fun enqueueActivityNow(context: Context): java.util.UUID = withContext(Dispatchers.IO) {
+        val manager = WorkManager.getInstance(context)
+        val existing = manager.getWorkInfosForUniqueWork(ACTIVITY_MANUAL_NAME).get()
+            .firstOrNull { !it.state.isFinished }
+        if (existing != null) return@withContext existing.id
+        val request = OneTimeWorkRequestBuilder<ActivityCollectWorker>()
+            .addTag("activity_collection_manual")
+            .build()
+        manager.enqueueUniqueWork(ACTIVITY_MANUAL_NAME, ExistingWorkPolicy.KEEP, request).result.get()
+        request.id
     }
 
     /** Periodic outbound check for a queued remote sync request; independent of the 6h data sync. */

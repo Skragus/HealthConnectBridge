@@ -17,14 +17,19 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         Hc2SpoolPage::class,
         Hc2ExportQueueRow::class,
         Hc2ExportedRecord::class,
+        ActivitySpoolBatch::class,
+        ActivityWindowStateRow::class,
+        ActivityExcludedPackage::class,
+        ActivityRuntimeState::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dailySyncStateDao(): DailySyncStateDao
     abstract fun hc2Dao(): Hc2Dao
     abstract fun exportDao(): ExportDao
+    abstract fun activityDao(): ActivityDao
 
     companion object {
         @Volatile
@@ -97,13 +102,50 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Additive v4 -> v5: opt-in Android activity spool, window state, exclusion list and
+         * cursor state; no existing table or row is touched.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `activity_spool` (" +
+                        "`batchId` TEXT NOT NULL, `runId` TEXT NOT NULL, " +
+                        "`chunkIndex` INTEGER NOT NULL, `chunkTotal` INTEGER NOT NULL, " +
+                        "`bodyJson` TEXT NOT NULL, `bodyDigest` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `attempts` INTEGER NOT NULL, " +
+                        "`lastError` TEXT, `state` TEXT NOT NULL, `coveredEndMs` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`batchId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `activity_window` (" +
+                        "`windowKey` TEXT NOT NULL, `state` TEXT NOT NULL, " +
+                        "`eventCount` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`windowKey`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `activity_excluded_package` (" +
+                        "`packageName` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`packageName`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `activity_state` (" +
+                        "`id` INTEGER NOT NULL, `cursorMs` INTEGER NOT NULL, " +
+                        "`firstRunDone` INTEGER NOT NULL, `lastRunAt` INTEGER NOT NULL, " +
+                        "`lastStatus` TEXT NOT NULL, `lastWindows` INTEGER NOT NULL, " +
+                        "`lastEvents` INTEGER NOT NULL, `lastBatches` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "watchdog_bridge_db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
                 INSTANCE = instance
                 instance
             }
