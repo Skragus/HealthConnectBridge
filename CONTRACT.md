@@ -50,7 +50,8 @@ downgraded.
 `ScheduleMigrationTest.remoteCheckAndRemoteSyncSchedulingDeduplicates`,
 `Hc2EngineTest.authRejectionStopsWithoutFallbackAndKeepsPending`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
-`LegacyV1RetirementTest.missingHc2KeyStopsWithoutLegacyUploadOrRetry`,
+`LegacyV1RetirementTest.missingHc2KeyStopsWithoutLegacyUploadOrRetry` (also asserts the
+logged `SyncStatus.MISSING_HC2_KEY_REASON`),
 `LegacyV1RetirementTest.legacyV1UploadImplementationIsRemoved`.
 
 ## 2. hc/2 wire and digest contract
@@ -206,7 +207,7 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 
 ## 6. Remote-triggered sync control
 
-**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour.
+**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
 *Evidence:* `RemoteSyncTest.pollUrlReportsDatedTypesAndFullCapabilities`,
 `RemoteSyncTest.parsesDatedRequestAndForwardsEveryFieldIntoWorkerInput`,
 `RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
@@ -218,6 +219,13 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 `RemoteSyncTest.retryableBlockingDefersRemoteAck`,
 `RemoteSyncTest.remoteDatesCapAtUtcTodayAndEnforceRangeBound`,
 `RemoteSyncTest.unsupportedRequestedTypesProduceClearBlockingReason`,
+`RemoteSyncDispatchTest.reportRemoteClearsProgressOnlyWhenAckAccepted`,
+`RemoteSyncDispatchTest.acceptedAckForDifferentRequestKeepsOpenProgress`,
+`RemoteSyncDispatchTest.staleTokenReclaimReusesPersistedWindowsWithoutRestartingAtWindowOne`,
+`RemoteSyncDispatchTest.persistedProgressReceiptsAreBoundedToAckLimit`,
+`RemoteSyncDispatchTest.datedRemoteRequestThroughWorkerUsesOrchestratorAndDatedAck`,
+`RemoteSyncDispatchTest.configuredLookbackRequestThroughWorkerUsesLegacyLoopAndLegacyAck`,
+`RemoteSyncDispatchTest.workerStartFlushAcceptsAckPersistedByRetry`,
 `ScheduleMigrationTest.remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims`,
 `Hc2EngineTest.fullReadSkipsChecksumAndSendsAllRecords`,
 `Hc2EngineTest.restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates`,

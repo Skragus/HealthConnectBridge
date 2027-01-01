@@ -101,7 +101,7 @@ dedupe, existing pagination and update-manifest checks.
 
 ## 4.0.4 — dated, typed and full remote syncs with resume
 
-Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdogbridge`, same signing key and no new Health Connect permission.
+Version 4.0.4 (`versionCode 9` as released). In-place signed update of `com.example.watchdogbridge`, same signing key and no new Health Connect permission.
 
 - **Capability reporting.** The 15-minute `RemoteSyncCheck` poll calls
   `GET /v2/bridge/sync-requests/next?device=<id>&capabilities=date_range,record_types,full_read`.
@@ -134,22 +134,42 @@ Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdog
   the same limit. Per-window persisted progress plus requested-type/date
   tracking lets a re-claimed request finish across attempts.
 - **Unchanged paths.** Configured-lookback six-hourly sync, the manual **Sync
-  History Now** button and remote-result acks behave as before. The legacy
-  `/v1/ingest/daily` upload was retired in 4.0.6; all uploads use hc/2.
+  History Now** button and remote-result acks behave as before. (At 4.0.4 the
+  legacy `/v1/ingest/daily` upload path was still present; it was retired in
+  4.0.6.)
 - **Retry, unsupported types and progress.** Retryable upload blocks
   (`upload_retry_pending`, `too_many_records`) defer the remote ack until the
   WorkManager retry instead of sending a terminal body; requested types matching
   no supported record type report `blocking_reason: "unsupported_types"`; a
   refreshed claim token replaces unfinished one-time work for the same request
-  id; accepted dated acks clear `hc2_remote_progress` (retry or a 409
-  claim_conflict keeps persisted windows for the re-claim) and persisted
-  receipts are capped at 256.
-- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (58 tests) adds
-  capability URL, claim parsing and worker-input forwarding, configured-request
-  defaults and legacy ack shape, restricted types, full-read checksum bypass,
-  persisted first-unfinished window resume, UTC-today/3660-day date bounds,
-  deferred retryable ack, unsupported-type blocking, claim-token refresh, and
-  ack `read_start_date`/`read_end_date`/`windows` shape/status assembly checks.
+  id; terminal dated acks clear `hc2_remote_progress`.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (58 tests at 4.0.4)
+  adds capability URL, claim parsing and worker-input forwarding,
+  configured-request defaults and legacy ack shape, restricted types, full-read
+  checksum bypass, persisted first-unfinished window resume, UTC-today/3660-day
+  date bounds, deferred retryable ack, unsupported-type blocking, claim-token
+  refresh, and ack `read_start_date`/`read_end_date`/`windows` shape/status
+  assembly checks.
+
+## 4.0.5 — accepted-only progress clear and bounded receipts
+
+Version 4.0.5 (`versionCode 10`). In-place signed update of
+`com.example.watchdogbridge`, same signing key and no new Health Connect
+permission.
+
+- **Resume progress cleared only on an accepted ack.** A dated request's
+  `hc2_remote_progress` is cleared by `flushPendingAcks` only when Kernel accepts
+  the pending ack. `Retry` and a `409 claim_conflict` keep the persisted windows
+  so a stale-token re-claim resumes at the first unfinished window instead of
+  restarting at window 1.
+- **Bounded persisted receipts.** Receipts persisted in `hc2_remote_progress`
+  are capped at the 256-receipt ack limit in `RemoteProgress` and the range
+  orchestrator.
+- **Worker dispatch tests.** Worker-level tests guard the dated-vs-configured
+  dispatch: dated remote requests use the persisted range orchestrator and dated
+  ack, configured-lookback requests keep the legacy loop and legacy ack shape.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (63 tests at 4.0.5;
+  58 before, 5 added).
 
 ## 4.0.6 — legacy v1 upload path retired
 
@@ -164,4 +184,4 @@ database or making a network call; the app status and sync button report the
 missing hc/2 credential. Existing shared preferences (`device_id`, preserved
 legacy-unused `api_key`, `lookback_days`, hc/2 keys) and Room
 `daily_sync_state`/hc/2 tables survive the upgrade.
-`./gradlew --no-daemon testProdDebugUnitTest` (67 tests).
+`./gradlew --no-daemon testProdDebugUnitTest` (67 tests at the 4.0.6 release).

@@ -174,6 +174,109 @@ class RemoteSyncDispatchTest {
     }
 
     @Test
+    fun acceptedAckForDifferentRequestKeepsOpenProgress() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val database = AppDatabase.testInstance(context)
+        try {
+            val progressStore = MemoryProgressStore()
+            val open = RemoteProgress(
+                requestId = "req-open",
+                windows = listOf(AckWindow("2026-03-05", "2026-03-05", 4)),
+                receipts = listOf("00000000-0000-0000-0000-000000000001"),
+            )
+            progressStore.save(open)
+            val runner = Hc2SyncRunner(
+                context, prefs, database, progressStore,
+                ackSender = { _, _ -> RemoteAck.Accepted },
+            )
+            val range = Hc2SyncRunner.RemoteRangeOutcome(
+                requestedStartDate = "2026-03-05",
+                requestedEndDate = "2026-03-05",
+                readStartDate = "2026-03-05",
+                readEndDate = "2026-03-05",
+                windows = listOf(AckWindow("2026-03-05", "2026-03-05", 3)),
+                complete = true,
+                receipts = listOf("00000000-0000-0000-0000-000000000002"),
+            )
+
+            runner.reportRemote("req-other", "tok-other", report(), range)
+            assertTrue("the other request's accepted ack is removed", database.hc2Dao().allAcks().isEmpty())
+            assertEquals(
+                "an accepted ack for a different request must not clear the open request's progress",
+                open,
+                RemoteProgress.parse(progressStore.raw),
+            )
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun workerStartFlushAcceptsAckPersistedByRetry() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        prefs.setLookbackDays(1)
+        val database = AppDatabase.testInstance(context)
+        val progressStore = MemoryProgressStore()
+        val open = RemoteProgress(
+            requestId = "req-retry-flush",
+            windows = listOf(AckWindow("2026-03-05", "2026-03-05", 2)),
+            receipts = listOf("00000000-0000-0000-0000-000000000001"),
+        )
+        progressStore.save(open)
+        val range = Hc2SyncRunner.RemoteRangeOutcome(
+            requestedStartDate = "2026-03-05",
+            requestedEndDate = "2026-03-05",
+            readStartDate = "2026-03-05",
+            readEndDate = "2026-03-05",
+            windows = listOf(AckWindow("2026-03-05", "2026-03-05", 2)),
+            complete = true,
+            receipts = listOf("00000000-0000-0000-0000-000000000001"),
+        )
+        val retrying = Hc2SyncRunner(
+            context, prefs, database, progressStore,
+            ackSender = { _, _ -> RemoteAck.Retry },
+        )
+        retrying.reportRemote("req-retry-flush", "tok-retry", report(), range)
+        val persisted = database.hc2Dao().allAcks().single()
+        assertEquals(1, persisted.attempts)
+        assertEquals("Retry must keep resume progress", open, RemoteProgress.parse(progressStore.raw))
+
+        val acceptedBodies = mutableListOf<String>()
+        val backend = FakeBackend()
+        val transport = FakeTransport()
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = backend,
+                transportOverride = transport,
+                ackSender = { _, body -> acceptedBodies.add(body); RemoteAck.Accepted },
+            )
+        }
+        try {
+            val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context).build()
+            val result = worker.doWork()
+            assertTrue(result is ListenableWorker.Result.Success)
+            assertEquals(
+                "worker-start flushPendingAcks must deliver the ack persisted by the Retry",
+                listOf(persisted.bodyJson),
+                acceptedBodies,
+            )
+            assertTrue("the accepted ack is removed", database.hc2Dao().allAcks().isEmpty())
+            assertNull("an accepted retried ack clears open progress at worker start", progressStore.raw)
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
     fun staleTokenReclaimReusesPersistedWindowsWithoutRestartingAtWindowOne() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val prefs = PreferencesRepository(context)
