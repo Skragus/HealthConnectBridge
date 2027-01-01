@@ -1,9 +1,9 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **4.0.4** (`versionCode 9`). See
+Current source version: **4.0.6** (`versionCode 11`). See
 [HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
-sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the legacy path and
+sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the retired legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and
 recovery procedures. Enduring product and architecture invariants, with their
 permanent regression tests, are recorded in [CONTRACT.md](CONTRACT.md); clause
@@ -16,12 +16,14 @@ the same serialized six-hour/manual worker uploads `POST /v2/ingest/health-conne
 per-type windows with durable receipts, unchanged confirmations, deletions and
 sleep/stage plus all-origin daily `StepsAggregate` evidence. A 15-minute
 outbound check claims an authorized Kernel remote-sync request and hands it to
-that same worker. With the hc/2 credential blank the legacy v1 path below
-remains in force. See [HC2_SYNC.md](HC2_SYNC.md).
+that same worker. The bridge uploads only hc/2: the legacy `/v1/ingest/daily`
+upload path was retired. With the hc/2 credential blank the worker reports
+that the hc/2 key is missing and stops cleanly without any network call. See
+[HC2_SYNC.md](HC2_SYNC.md).
 
 HealthConnectBridge is the Android app behind WatchdogBridge. It reads Health
 Connect records, preserves original record timestamps and source identities,
-and sends a field-agnostic raw snapshot to the canonical
+and sends them to the canonical
 [Skragus/contextkernel](https://github.com/Skragus/contextkernel) ingestion
 platform. The backend owns normalization, history and
 nutrition/weight/steps interpretation.
@@ -38,33 +40,31 @@ nutrition/weight/steps interpretation.
 - **The old hourly worker is retired.** Startup and app-upgrade reconciliation
   cancel the previous intraday work and tags. `HealthConnectIntradayWorker`
   remains only as a migration tombstone.
-- **All new uploads go to `POST /v1/ingest/daily`.** The default ingestion host
-  is **`https://kernel.skragus.me/`** (local ContextKernel API compatibility
-  ingress, forwarding to the local ingest service). The old Railway hostname is
-  retired.
-- **Paginated and partial reads are explicit.** The repository reads all Health
-  Connect pages, records per-type completeness in `_sync`, and retains empty
-  successful record types. A failed/incomplete read does **not** advance a
-  complete local acknowledgment hash.
+- **All uploads are hc/2.** The bridge posts per-type units to
+  `POST /v2/ingest/health-connect`. The legacy `/v1/ingest/daily` upload path
+  was retired in 4.0.6; with no hc/2 credential the worker reports the missing
+  key and performs no network upload. The default ingestion host is
+  **`https://kernel.skragus.me/`**. The old Railway hostname is retired.
+- **Paginated reads are explicit.** The hc/2 backend pages every provider read
+  and retains per-type completeness and bounded failure states. Failed or empty
+  reads never advance a window digest.
 - **Existing local identity is preserved across an in-place upgrade.** The app
-  keeps the previous `device_id`, preferences, API key and Room storage.
+  keeps the previous `device_id`, preferences (including the preserved,
+  legacy-unused `api_key`), hc/2 settings and Room storage.
 
 ## Architecture
 
 ```text
 Android Health Connect
-  → HealthConnectRepository (raw records + paginated reads)
-  → HealthConnectDailyWorker (six-hour schedule / manual history)
-  → DataHasher + Room DailySyncState (complete-upload acknowledgments)
-  → IngestApi POST https://kernel.skragus.me/v1/ingest/daily
-  → ContextKernel API compatibility ingress
-  → ContextKernel canonical ingestion + PostgreSQL
+  → HealthConnectHc2Backend (typed reads, paging, pacing, Changes)
+  → HealthConnectDailyWorker (six-hour schedule / manual history / remote sync)
+  → Hc2SyncEngine (canonical JSON, Room state, receipts, deletes)
+  → Hc2Api POST https://kernel.skragus.me/v2/ingest/health-connect
+  → ContextKernel hc/2 ingestion + PostgreSQL
 ```
 
-The app sends the existing V3 field-agnostic payload (`schema_version`, `date`,
-`raw_json`, and `source` including `device_id` and `collected_at`). This is
-**not** a second nutrition database, and the bridge must not interpret missing
-records as deletions.
+This is **not** a second nutrition database, and the bridge must not interpret
+missing records as deletions; removals are explicit ID-only delete records.
 
 ## Build and configuration
 
@@ -76,23 +76,23 @@ installed app). The `staging` flavor adds `.staging`.
 ```
 
 `local.properties` (gitignored) supplies the local Android SDK path, optional
-`baseUrl`/`apiKey` overrides, and the **non-committed** release signing values:
+`baseUrl` overrides, and the **non-committed** release signing values:
 
 ```properties
 sdk.dir=/home/.../Android/Sdk
 # optional overrides (defaults work for production)
 # baseUrl="https://kernel.skragus.me/"
-# apiKey="..."
 # signingStoreFile=/path/to/healthconnectbridge-release.keystore
 # signingStorePassword=...
 # signingKeyAlias=androiddebugkey
 # signingKeyPassword=...
 ```
 
-The app also has a masked API-key setting; existing installations keep their
-stored API key across upgrades. Release builds are signed with the recovered
-original certificate (`SHA-256 9ce556dc…71575`). Never commit a keystore,
-password or production credential.
+The app has a masked **hc/2 sync credential** setting; the old `api_key`
+preference is preserved across upgrades but unused for uploads. Release builds
+are signed with the recovered original certificate
+(`SHA-256 9ce556dc…71575`). Never commit a keystore, password or production
+credential.
 
 ## Self-updates (GitHub Releases)
 
@@ -124,8 +124,10 @@ emergency rebuild steps.
 
 ## Development and limitations
 
-The UI provides Health Connect permissions, lookback and API-key settings,
-sync-now, WorkManager status, date-range backfill and app updates. Do not rely
+The UI provides Health Connect permissions, lookback and hc/2 credential
+settings, sync-now, WorkManager status, date-range backfill and app updates.
+Without an hc/2 credential the UI reports that the hc/2 key is missing and
+refuses to start sync. Do not rely
 on WorkManager's `SUCCEEDED` alone as independent proof that every Health
 Connect record was available. See [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for
 partial-read, retry and rollback behavior.

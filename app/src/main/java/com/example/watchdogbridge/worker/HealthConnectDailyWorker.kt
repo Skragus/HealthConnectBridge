@@ -4,23 +4,16 @@ import android.content.Context
 import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import com.example.watchdogbridge.data.HealthConnectRepository
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.SyncStatus
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
 import com.example.watchdogbridge.data.hc2.resolveRequestedTypes
 import com.example.watchdogbridge.data.local.AppDatabase
-import com.example.watchdogbridge.data.local.DailySyncState
-import com.example.watchdogbridge.data.model.DailyIngestRequest
-import com.example.watchdogbridge.data.model.Source
-import com.example.watchdogbridge.network.NetworkClient
 import com.example.watchdogbridge.network.RemoteDateRange
 import com.example.watchdogbridge.network.RemoteSyncInput
-import com.example.watchdogbridge.util.DataHasher
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -28,9 +21,10 @@ import java.time.temporal.ChronoUnit
 
 /**
  * One serialized worker for periodic history, manual sync, custom backfill and
- * remote-triggered requests. When an hc/2 credential is configured it runs the
- * per-type hc/2 pipeline; otherwise it keeps the supported legacy v1 path.
- * A rejected hc/2 credential stops the run with no silent legacy fallback.
+ * remote-triggered requests. It runs the per-type hc/2 pipeline only; the
+ * legacy v1 upload path is retired. With no hc/2 credential it stops cleanly
+ * with a non-retry outcome and makes no network call. A rejected hc/2
+ * credential stops the run with no silent downgrade.
  */
 class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     companion object {
@@ -48,87 +42,42 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
 
     override suspend fun doWork(): Result = syncMutex.withLock {
         val prefs = PreferencesRepository(applicationContext)
-        val database = databaseProvider(applicationContext)
-        val dao = database.dailySyncStateDao()
-        val repo = HealthConnectRepository(applicationContext)
-        NetworkClient.initialize(applicationContext)
-        val today = LocalDate.now()
-        val remote = RemoteSyncInput.fromMap(inputData.keyValueMap)
-        val datedRemote = remote.requestId != null && remote.isDated()
-        val start: LocalDate
-        val end: LocalDate
-        val remoteStart = remote.startDate
-        val remoteEnd = remote.endDate
-        if (datedRemote) {
-            // Dated remote request: apply requested dates, capped at UTC today.
-            when (
-                val resolved = RemoteDateRange.resolve(
-                    remoteStart,
-                    remoteEnd,
-                    LocalDate.now(ZoneOffset.UTC),
-                )
-            ) {
-                is RemoteDateRange.Ok -> {
-                    start = resolved.start
-                    end = resolved.end
-                }
-                RemoteDateRange.Invalid -> return@withLock Result.failure()
-            }
-        } else {
-            end = inputData.getString("end_date")?.let(LocalDate::parse) ?: today
-            start = inputData.getString("start_date")?.let(LocalDate::parse)
-                ?: today.minusDays(inputData.getInt("days", prefs.getLookbackDays() - 1).toLong())
-            if (start > end || end > today || ChronoUnit.DAYS.between(start, end) > 3660) {
-                return@withLock Result.failure()
-            }
-        }
         if (prefs.isHc2Configured()) {
+            val database = databaseProvider(applicationContext)
+            val today = LocalDate.now()
+            val remote = RemoteSyncInput.fromMap(inputData.keyValueMap)
+            val datedRemote = remote.requestId != null && remote.isDated()
+            val start: LocalDate
+            val end: LocalDate
+            val remoteStart = remote.startDate
+            val remoteEnd = remote.endDate
+            if (datedRemote) {
+                // Dated remote request: apply requested dates, capped at UTC today.
+                when (
+                    val resolved = RemoteDateRange.resolve(
+                        remoteStart,
+                        remoteEnd,
+                        LocalDate.now(ZoneOffset.UTC),
+                    )
+                ) {
+                    is RemoteDateRange.Ok -> {
+                        start = resolved.start
+                        end = resolved.end
+                    }
+                    RemoteDateRange.Invalid -> return@withLock Result.failure()
+                }
+            } else {
+                end = inputData.getString("end_date")?.let(LocalDate::parse) ?: today
+                start = inputData.getString("start_date")?.let(LocalDate::parse)
+                    ?: today.minusDays(inputData.getInt("days", prefs.getLookbackDays() - 1).toLong())
+                if (start > end || end > today || ChronoUnit.DAYS.between(start, end) > 3660) {
+                    return@withLock Result.failure()
+                }
+            }
             return@withLock runHc2(prefs, database, start, end, remote, datedRemote)
         }
-        if (prefs.getApiKey().isBlank()) return@withLock Result.retry()
-        try {
-            if (!repo.hasPermissions()) return@withLock Result.retry()
-            val zone = ZoneId.systemDefault()
-            var needsRetry = false
-            // Most recent day first; a failed older backfill does not starve today.
-            for (offset in 0..ChronoUnit.DAYS.between(start, end)) {
-                val day = end.minusDays(offset)
-                val dayString = day.toString()
-                val read = repo.readSnapshot(
-                    day.atStartOfDay(zone).toInstant().toEpochMilli(),
-                    day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-                )
-                val request = DailyIngestRequest(
-                    date = dayString, rawJson = read.rawJson,
-                    source = Source(deviceId = prefs.getDeviceId(), collectedAt = Instant.now().toString())
-                )
-                val hash = DataHasher.computeHash(request)
-                val previous = dao.getSyncState(dayString)
-                if (read.complete && previous?.dataHash == hash) continue
-                val response = NetworkClient.api.postDaily(request)
-                // Partial records are durable server-side, but must not acknowledge a
-                // complete local snapshot. Retry failed pages/types on the next run.
-                if (response.isSuccessful && read.complete) {
-                    dao.insertOrUpdate(
-                        DailySyncState(
-                            date = dayString, dataHash = hash,
-                            lastSyncedAt = System.currentTimeMillis()
-                        )
-                    )
-                } else {
-                    needsRetry = true
-                    Log.w("HistoricalSync", "Snapshot needs retry status=${response.code()} complete=${read.complete}")
-                }
-                delay(1000)
-            }
-            if (!needsRetry) prefs.setLastSyncRun(System.currentTimeMillis())
-            if (needsRetry) Result.retry() else Result.success()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Log.w("HistoricalSync", "Sync failed error_type=${error.javaClass.simpleName}")
-            Result.retry()
-        }
+        Log.w("Hc2Sync", SyncStatus.MISSING_HC2_KEY_REASON)
+        Result.failure()
     }
 
     private suspend fun runHc2(

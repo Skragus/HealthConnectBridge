@@ -1,5 +1,8 @@
 # WatchdogBridge Todo List
 
+Historical setup checklist; superseded documentation lives in `README.md`. The legacy
+`/v1/ingest/daily` upload path and `IngestApi`/Samsung Health code were removed in 4.0.6.
+
 Based on `app/plan.md`.
 
 ## 1. Project Setup & Dependencies

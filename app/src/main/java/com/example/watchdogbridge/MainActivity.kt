@@ -21,6 +21,7 @@ import androidx.work.Data
 import androidx.work.WorkManager
 import com.example.watchdogbridge.data.HealthConnectRepository
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.SyncStatus
 import com.example.watchdogbridge.ui.theme.WatchdogBridgeTheme
 import com.example.watchdogbridge.update.UpdateInfo
 import com.example.watchdogbridge.update.UpdateManager
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        status = SyncStatus.initialStatus(prefs.isHc2Configured())
         installedVersion = UpdateManager.installedVersionLabel(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -69,8 +71,8 @@ class MainActivity : ComponentActivity() {
                         Text(status)
                         Button(onClick = { lifecycleScope.launch { permissions.launch(health.getPermissions()) } }) { Text("Health Connect Permissions") }
                         OutlinedTextField(value = lookback, onValueChange = { lookback = it }, label = { Text("Lookback days (1–30, includes today)") })
-                        OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("API key") }, visualTransformation = PasswordVisualTransformation())
-                        OutlinedTextField(value = v2key, onValueChange = { v2key = it }, label = { Text("hc/2 sync credential (blank keeps legacy)") }, visualTransformation = PasswordVisualTransformation())
+                        OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("API key (legacy, preserved; unused)") }, visualTransformation = PasswordVisualTransformation())
+                        OutlinedTextField(value = v2key, onValueChange = { v2key = it }, label = { Text("hc/2 sync credential") }, visualTransformation = PasswordVisualTransformation())
                         Button(onClick = {
                             val days = lookback.toIntOrNull()
                             if (days == null || days !in 1..30) status = "Choose 1–30 lookback days"
@@ -79,7 +81,7 @@ class MainActivity : ComponentActivity() {
                                 prefs.setApiKey(key)
                                 prefs.setV2ApiKey(v2key)
                                 WorkerUtil.scheduleWorkers(applicationContext)
-                                status = "Settings saved"
+                                status = if (prefs.isHc2Configured()) "Settings saved" else SyncStatus.MISSING_HC2_KEY
                             }
                         }) { Text("Save Settings") }
                         Button(onClick = { enqueue(Data.EMPTY) }) { Text("Sync History Now") }
@@ -164,7 +166,7 @@ class MainActivity : ComponentActivity() {
 
     private fun enqueue(data: Data) {
         lifecycleScope.launch {
-            if (prefs.getApiKey().isBlank() && !prefs.isHc2Configured()) { status = "Save your API key before syncing"; return@launch }
+            if (!prefs.isHc2Configured()) { status = SyncStatus.MISSING_HC2_KEY; return@launch }
             val id = WorkerUtil.enqueueManual(applicationContext, data)
             WorkManager.getInstance(applicationContext).getWorkInfoByIdLiveData(id).observe(this@MainActivity) {
                 if (it != null) status = "Historical sync: ${it.state}"
@@ -178,7 +180,7 @@ class MainActivity : ComponentActivity() {
                 WorkManager.getInstance(applicationContext).getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get()
             }
             val active = infos.firstOrNull { !it.state.isFinished }
-            status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nTransport: ${if (prefs.isHc2Configured()) "hc/2 per-type receipts" else "legacy daily snapshot"}\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
+            status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nTransport: ${SyncStatus.transport(prefs.isHc2Configured())}\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
         }
     }
 }
