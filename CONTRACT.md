@@ -87,12 +87,20 @@ rejection. Only acceptance produces a receipt; a `409` conflict or a permanent
 rejection deletes the pending unit without one. Unchanged windows send a digest
 confirmation instead of records; a `409 reread_required` clears the baseline
 and performs one bounded full reread with a fresh request id. Scans over 1,000
-records are paged with a stable scan id and all pages are spooled before the
-first send. Partial, failed, permission-limited and unavailable reads never
-advance the last-good digest. The last delete batch of a drain carries the next
-Changes cursor, and that cursor is persisted only after durable acceptance of
-that batch; a drain with no deletions persists the drained next token
-immediately.
+records are paged with a stable scan id: provider pages are read one bounded
+page at a time, each raw page is durably spooled before the next provider read,
+each page body is built from one spool page at a time, and all page units are
+persisted in Room before the first send (the window is never materialised as
+one record list or as all page bodies in heap at once). Pending replay loads
+one persisted body at a time and replays a pending page scan only when the
+scan is complete (pages `1..pageTotal` all present and consistent); an
+interrupted persist cannot leave a partial page set, and any incomplete scan
+is dropped, its window baseline cleared and the window re-read instead of
+being counted complete (`incomplete_scan`). Partial, failed, permission-limited and
+unavailable reads never advance the last-good digest. The last delete batch of
+a drain carries the next Changes cursor, and that cursor is persisted only
+after durable acceptance of that batch; a drain with no deletions persists the
+drained next token immediately.
 The cursor mechanism is fail-closed: a permanently rejected (`rejected_*`)
 window or a retryable failed upload (including a pending `confirm`) surfaces
 its blocking state and leaves the per-type Changes cursor at its last accepted
@@ -104,6 +112,9 @@ run and the cursor advances only once that window or delete batch is accepted.
 *Evidence:* `Hc2EngineTest.completeThenCheapUnchangedConfirm`,
 `Hc2EngineTest.rereadRequiredClearsBaselineAndResendsFullWithFreshRequestId`,
 `Hc2EngineTest.largeWindowIsPagedWithPersistedPagesAndFinalDigest`,
+`Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`,
+`Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
+`Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
 `Hc2EngineTest.failedUploadReplaysIdenticalRequestAfterRestart`,
 `Hc2EngineTest.deletesUseChangesCursorAndAdvanceOnlyAfterAcceptance`,
 `Hc2EngineTest.permanentRejectionDoesNotAdvanceChangesCursor`,
@@ -112,30 +123,33 @@ run and the cursor advances only once that window or delete batch is accepted.
 `Hc2EngineTest.partialReadUsesActualSubrangeAndNeverAdvancesDigest`.
 
 **C6. Provider reads page, pace and scope Changes feeds.**
-`HealthConnectHc2Backend` exhausts every records page with `pageToken` passed
-on each request, stops on a null/blank token and fails a type on a repeated
-token; it paces provider calls (800 ms per records page, 300 ms per daily
+`HealthConnectHc2Backend.readRecordsBounded` exhausts every records page with
+`pageToken` passed on each request, stops on a null/blank token and fails a type
+on a repeated token; it streams at most one 1,000-record provider page at a time
+to the engine's durably spooled page sink instead of collecting the window in
+memory. It paces provider calls (800 ms per records page, 300 ms per daily
 aggregate, 200 ms per Changes call), caches granted permissions for 20 s of
 `elapsedRealtime` TTL, and waits 40 s to retry once on a provider
-quota/rate-limit error. Changes feeds are limited to `StepsRecord`,
-`SleepSessionRecord`, `WeightRecord` and `NutritionRecord`; the token is
-acquired before the bounded read. A mid-drain token expiry deletes the token
-and fetches a fresh one, stopping that type for the run with
-`changes_token_expired`; missing or revoked permission deletes the token and
-stops the type with `permission_denied`; a type whose changes token cannot be
-obtained (unsupported changes) stays snapshot-only.
+quota/rate-limit error (only before any page was emitted). Changes feeds are
+limited to `StepsRecord`, `SleepSessionRecord`, `WeightRecord` and
+`NutritionRecord`; the token is acquired before the bounded read. A mid-drain
+token expiry deletes the token and fetches a fresh one, stopping that type for
+the run with `changes_token_expired`; missing or revoked permission deletes the
+token and stops the type with `permission_denied`; a type whose changes token
+cannot be obtained (unsupported changes) stays snapshot-only.
 *Evidence:* `ContractInvariantsTest.providerBackendPagesPacesAndRetriesQuotaOnce`
 (source guard for `pageToken = token`, the three `pace(...)` intervals, the
 one-shot quota retry and the 20 s permission cache),
 `ContractInvariantsTest.changesFeedsAreScopedToFourCoreTypes`,
 `Hc2EngineTest.changesTokenIsAcquiredBeforeBoundedReadAndDrainedAfterAcceptance`,
 `Hc2EngineTest.changesFeedsOnlyForCoreTypes`,
-`Hc2EngineTest.permissionDeniedStopsTypeOnceWithoutTokenOrEndlessRetry`.
+`Hc2EngineTest.permissionDeniedStopsTypeOnceWithoutTokenOrEndlessRetry`,
+`Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`.
 Gap: `PaginationTest` exercises the legacy `PageReader.readAllPages` helper
 used by `HealthConnectRepository`, not the hc/2 backend's own page loop; the
 blank final-token stop and repeated-token failure in
-`HealthConnectHc2Backend.readRecords` have no dedicated unit test, and no unit
-test exercises a mid-drain token expiry.
+`HealthConnectHc2Backend.readRecordsBounded` have no dedicated unit test, and no
+unit test exercises a mid-drain token expiry.
 Verification procedure for the provider-only parts: confirm the named source
 guards and the paging loop in `HealthConnectHc2Backend.kt` still match, and
 run a real-device Health Connect sync over a >1,000-record window before
@@ -151,11 +165,13 @@ Production application id stays `com.example.watchdogbridge` (staging adds
 credential is stored separately (`api_key_v2`, masked, never logged); a blank
 credential stops sync with a missing-hc/2-key report (the v1 upload path is
 retired).
-Room migration 1 → 2 is additive (`hc2_pending_unit`, `hc2_window_state`,
-`hc2_change_token`, `hc2_pending_ack`) with no destructive fallback, keeping
-existing `daily_sync_state` acknowledgements. Never uninstall or clear app data
-to resolve a signature or upgrade problem.
+Room migrations are additive with no destructive fallback: 1 → 2 adds
+`hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`, `hc2_pending_ack`
+keeping existing `daily_sync_state` acknowledgements, and 2 → 3 adds the
+transient bounded read spool `hc2_read_spool` keeping every existing hc/2 row.
+Never uninstall or clear app data to resolve a signature or upgrade problem.
 *Evidence:* `Hc2MigrationTest.upgradesRoomWithoutDestructiveFallbackAndKeepsLegacyAckHistory`,
+`Hc2MigrationTest.upgradesV2ToV3AdditivelyKeepingHc2Rows`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
 `PreferencesContractTest.newInstallationGetsStableDeviceIdEpochAndBoundedLookback`,
 `PreferencesContractTest.lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite`,
@@ -207,12 +223,13 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 
 ## 6. Remote-triggered sync control
 
-**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
+**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range; a window with any failing unit (`SyncReport.FAILURE_STATES`: failed, partial, permission_denied, history_limited, unavailable, disabled) stays unfinished in persisted progress and is re-read on resume instead of being skipped. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
 *Evidence:* `RemoteSyncTest.pollUrlReportsDatedTypesAndFullCapabilities`,
 `RemoteSyncTest.parsesDatedRequestAndForwardsEveryFieldIntoWorkerInput`,
 `RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
 `RemoteSyncTest.requestedTypesAreRestrictedToKnownRecordTypes`,
 `RemoteSyncTest.resumedRangeContinuesFromFirstUnfinishedWindowWithPersistedProgress`,
+`RemoteSyncTest.datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed`,
 `RemoteSyncTest.configuredLookbackRemoteRequestUsesLegacyAckWithoutDatedFields`,
 `RemoteSyncTest.datedRemoteAckAssemblesStatusAndReadRange`,
 `RemoteSyncTest.resultAckCarriesReadRangeAndExactWindowShape`,
@@ -230,6 +247,32 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 `Hc2EngineTest.fullReadSkipsChecksumAndSendsAllRecords`,
 `Hc2EngineTest.restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates`,
 `Hc2EngineTest.completeThenCheapUnchangedConfirm`.
+
+**C12. Dense history syncs are bounded and per-type failures end with a terminal ack.**
+A long (up to 31-day) window with tens of thousands of records (for example
+HeartRateRecord) is read, stored and sent in bounded memory: provider pages are
+streamed and durably spooled one at a time, page bodies are materialised one at
+a time, and pending bodies are replayed one at a time; the 31-day/40,000-record
+window never materialises all records or all page bodies in heap. A requested
+type that cannot be read (provider exception, exhausted quota,
+unsupported/security, or a Throwable such as OutOfMemoryError) is reported
+failed without stopping the other requested types; its last-good digest is
+never advanced and no zero or deletion records are emitted (C1). A dated or
+configured remote result ack is terminal and its `blocking_reason` names the
+failing types with their failing-unit counts (`failed_types=Type:count,...`),
+so Kernel does not re-claim the request forever. The worker catches Throwable
+(rethrowing `CancellationException`) so an Error produces a terminal failure
+ack (`worker_error:<SimpleName>`) and a failure result instead of a silent
+process death or retry loop, and a cancelled worker persists a durable terminal
+ack (`worker_cancelled`) that the next worker start flushes.
+*Evidence:* `Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`,
+`Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
+`Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
+`Hc2EngineTest.unreadableTypeIsReportedFailedWhileOtherTypesComplete`,
+`RemoteSyncTest.datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed`,
+`RemoteSyncDispatchTest.datedRequestWithUnreadableTypeAcksTerminalFailureNamingType`,
+`RemoteSyncDispatchTest.workerCancellationPersistsTerminalRemoteAck`,
+`RemoteSyncDispatchTest.workerErrorPersistsTerminalRemoteAckWithoutRetryLoop`.
 
 ## Not part of this contract
 

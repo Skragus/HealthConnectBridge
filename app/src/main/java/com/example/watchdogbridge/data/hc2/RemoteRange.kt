@@ -167,7 +167,8 @@ class RemoteRangeOrchestrator(
             }
             val unfinished = report.blockingReason != null ||
                 (report.counts["failed"] ?: 0) > 0 ||
-                (report.counts["partial"] ?: 0) > 0
+                (report.counts["partial"] ?: 0) > 0 ||
+                report.units.any { it.state in SyncReport.FAILURE_STATES }
             if (report.blockingReason == "upload_retry_pending" || report.blockingReason == "too_many_records") {
                 needsRetry = true
             }

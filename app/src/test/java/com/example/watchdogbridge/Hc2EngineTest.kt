@@ -8,14 +8,18 @@ import com.example.watchdogbridge.data.hc2.Hc2Json
 import com.example.watchdogbridge.data.hc2.Hc2Store
 import com.example.watchdogbridge.data.hc2.Hc2SyncEngine
 import com.example.watchdogbridge.data.hc2.Hc2Transport
+import com.example.watchdogbridge.data.hc2.PendingUnitMeta
 import com.example.watchdogbridge.data.hc2.SendResult
 import com.example.watchdogbridge.data.hc2.TypeRead
 import com.example.watchdogbridge.data.hc2.Window
 import com.example.watchdogbridge.data.local.Hc2PendingUnit
+import com.example.watchdogbridge.data.local.Hc2SpoolPage
 import com.example.watchdogbridge.data.local.Hc2WindowState
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -43,17 +47,71 @@ class Hc2EngineTest {
         val pending = linkedMapOf<String, Hc2PendingUnit>()
         val windows = mutableMapOf<String, Hc2WindowState>()
         val tokens = mutableMapOf<String, String>()
-        override suspend fun allPending(): List<Hc2PendingUnit> =
+        val spool = linkedMapOf<String, Hc2SpoolPage>()
+        val spoolEvents = mutableListOf<String>()
+        val pendingLoads = mutableListOf<String>()
+        var pendingLoadListener: ((String) -> Unit)? = null
+        var failPendingPageNo: Int? = null
+        var failPendingError: Throwable? = null
+        var allPendingCalls = 0
+        override suspend fun allPending(): List<Hc2PendingUnit> {
+            allPendingCalls++
+            return pending.values.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
+        }
+        override suspend fun allPendingMeta(): List<PendingUnitMeta> =
             pending.values.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
+                .map {
+                    PendingUnitMeta(
+                        requestId = it.requestId,
+                        type = it.type,
+                        kind = it.kind,
+                        windowKey = it.windowKey,
+                        scan = it.scan,
+                        pageNo = it.pageNo,
+                        pageTotal = it.pageTotal,
+                    )
+                }
+        override suspend fun pending(requestId: String): Hc2PendingUnit? {
+            pendingLoads.add(requestId)
+            pendingLoadListener?.invoke(requestId)
+            return pending[requestId]
+        }
         override suspend fun pendingForType(type: String) =
             pending.values.filter { it.type == type }.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
-        override suspend fun putPending(unit: Hc2PendingUnit) { pending[unit.requestId] = unit }
+        override suspend fun hasPendingForType(type: String) = pending.values.any { it.type == type }
+        override suspend fun putPending(unit: Hc2PendingUnit) {
+            val failNo = failPendingPageNo
+            if (failNo != null && unit.kind == "page" && unit.pageNo == failNo) {
+                throw failPendingError ?: OutOfMemoryError("persist")
+            }
+            pending[unit.requestId] = unit
+        }
         override suspend fun deletePending(requestId: String) { pending.remove(requestId) }
+        override suspend fun deletePendingForScan(scan: String) {
+            pending.values.filter { it.scan == scan }.forEach { pending.remove(it.requestId) }
+        }
         override suspend fun window(key: String) = windows[key]
         override suspend fun putWindow(state: Hc2WindowState) { windows[state.key] = state }
         override suspend fun token(type: String) = tokens[type]
         override suspend fun putToken(type: String, token: String, updatedAt: Long) { tokens[type] = token }
         override suspend fun deleteToken(type: String) { tokens.remove(type) }
+        override suspend fun putSpoolPage(page: Hc2SpoolPage) {
+            spool[page.id] = page
+            spoolEvents.add("put:${page.scan}:${page.pageNo}")
+        }
+        override suspend fun spoolPageCount(scan: String) = spool.values.count { it.scan == scan }
+        override suspend fun spoolPage(scan: String, pageNo: Int): Hc2SpoolPage? {
+            spoolEvents.add("get:$scan:$pageNo")
+            return spool["$scan:$pageNo"]
+        }
+        override suspend fun deleteSpoolPage(scan: String, pageNo: Int) {
+            spool.remove("$scan:$pageNo")
+            spoolEvents.add("delete:$scan:$pageNo")
+        }
+        override suspend fun deleteSpool(scan: String) {
+            spool.values.filter { it.scan == scan }.forEach { spool.remove(it.id) }
+        }
+        override suspend fun clearSpool() { spool.clear() }
     }
 
     private class FakeBackend(
@@ -62,13 +120,21 @@ class Hc2EngineTest {
         var aggregates: MutableMap<String, AggregateRead> = mutableMapOf(),
         var tokenValue: String? = "t-1",
         var drain: (String, String) -> ChangesDrain = { _, token -> ChangesDrain(emptyList(), emptyList(), "$token-next", false) },
+        var throwType: String? = null,
+        var throwError: Throwable? = null,
     ) : Hc2Backend {
         val events = mutableListOf<String>()
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         override suspend fun grantedPermissions() = granted
-        override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+        override suspend fun readRecordsBounded(
+            type: String,
+            start: Instant,
+            end: Instant,
+            onPage: suspend (List<JsonElement>) -> Unit,
+        ): TypeRead {
             events.add("read:$type")
+            if (type == throwType) throw throwError ?: OutOfMemoryError("boom")
             return reads[type] ?: TypeRead.Complete(emptyList())
         }
         override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead =
@@ -116,9 +182,9 @@ class Hc2EngineTest {
     }
 
     private fun engine(
-        backend: FakeBackend,
+        backend: Hc2Backend,
         store: MemoryStore,
-        transport: FakeTransport,
+        transport: Hc2Transport,
         ids: Iterator<String>,
     ): Hc2SyncEngine = Hc2SyncEngine(
         backend = backend,
@@ -559,5 +625,371 @@ class Hc2EngineTest {
         assertEquals(firstBody, transport.sent.last())
         assertEquals(pending.requestId, JsonParser.parseString(transport.sent.last()).asJsonObject.get("request_id").asString)
         assertTrue(store.pending.isEmpty())
+    }
+
+    private inner class StreamingHeartRateBackend(
+        private val store: MemoryStore,
+        private val totalRecords: Int = 40_000,
+        private val pageSize: Int = 1000,
+    ) : Hc2Backend {
+        override val deviceId = "phone-1"
+        override val epoch = "store-A"
+        var maxRecordsPerCallback = 0
+        var pagesEmitted = 0
+        var readCalls = 0
+        var spooledBeforeNextRead = true
+        override suspend fun grantedPermissions(): Set<String> =
+            setOf("android.permission.health.READ_HEART_RATE")
+        override suspend fun readRecordsBounded(
+            type: String,
+            start: Instant,
+            end: Instant,
+            onPage: suspend (List<JsonElement>) -> Unit,
+        ): TypeRead {
+            require(type == "HeartRateRecord")
+            readCalls++
+            var emitted = 0
+            while (emitted < totalRecords) {
+                if (pagesEmitted > 0 && store.spool.size < pagesEmitted) {
+                    // Every earlier page must already be durably spooled before the next read.
+                    spooledBeforeNextRead = false
+                }
+                val size = minOf(pageSize, totalRecords - emitted)
+                val page = ArrayList<JsonElement>(size)
+                for (index in emitted until emitted + size) {
+                    page.add(heartRateRecord(index))
+                }
+                maxRecordsPerCallback = maxOf(maxRecordsPerCallback, page.size)
+                pagesEmitted++
+                onPage(page)
+                if (store.spool.size < pagesEmitted) spooledBeforeNextRead = false
+                emitted += size
+            }
+            return TypeRead.Streamed(recordCount = totalRecords, pageCount = pagesEmitted)
+        }
+        override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead = AggregateRead.Value(0)
+        override suspend fun changesToken(type: String): String? = null
+        override suspend fun drainChanges(type: String, token: String): ChangesDrain =
+            ChangesDrain(emptyList(), emptyList(), token, false)
+    }
+
+    private fun heartRateRecord(index: Int): JsonElement = JsonObject().apply {
+        add("metadata", JsonObject().apply { addProperty("id", "hr-%05d".format(index)) })
+        addProperty("bpm", 60 + (index % 40))
+    }
+
+    @Test
+    fun denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory() = runBlocking {
+        val store = MemoryStore()
+        val backend = StreamingHeartRateBackend(store)
+        val longWindow = Window(
+            Instant.parse("2026-11-07T00:00:00Z"),
+            Instant.parse("2026-12-08T00:00:00Z"),
+        )
+        val windowKey = "HeartRateRecord|${longWindow.startIso}|${longWindow.endIso}"
+        val pageSummaries = mutableListOf<Triple<Int, Int, Int>>() // number, total, recordCount
+        val scans = mutableSetOf<String>()
+        val requestIds = mutableSetOf<String>()
+        var pendingAtFirstSend = -1
+        var maxRecordsInSentPage = 0
+        var sends = 0
+        val recordHashes = mutableListOf<String>()
+        val recordIds = mutableSetOf<String>()
+        val replayEvents = mutableListOf<String>()
+        var failAllSends = true
+        var recordReplayEvents = false
+
+        val transport = object : Hc2Transport {
+            override suspend fun sendUnit(canonicalBody: String): SendResult {
+                if (pendingAtFirstSend < 0) pendingAtFirstSend = store.pending.size
+                if (recordReplayEvents) replayEvents.add("send")
+                sends++
+                val obj = JsonParser.parseString(canonicalBody).asJsonObject
+                assertEquals("HeartRateRecord", obj.get("type").asString)
+                val page = obj.getAsJsonObject("page")
+                val number = page.get("number").asInt
+                val total = page.get("total").asInt
+                if (failAllSends) return SendResult.Retryable(503, "busy")
+                scans.add(page.get("scan").asString)
+                requestIds.add(obj.get("request_id").asString)
+                val records = obj.getAsJsonArray("records")
+                maxRecordsInSentPage = maxOf(maxRecordsInSentPage, records.size())
+                pageSummaries.add(Triple(number, total, records.size()))
+                records.forEach { record ->
+                    recordIds.add(Hc2Json.recordId(record))
+                    recordHashes.add(CanonicalJson.sha256Hex(CanonicalJson.canonical(record)))
+                }
+                val digest = if (number == total) {
+                    val array = JsonArray()
+                    recordHashes.sorted().forEach { array.add(it) }
+                    CanonicalJson.sha256Hex(CanonicalJson.canonical(array))
+                } else {
+                    null
+                }
+                return SendResult.Accepted(
+                    receipt = "hr-receipt-$number",
+                    state = "page",
+                    digest = digest,
+                    counts = mapOf("stored" to records.size()),
+                    projection = "capture_only",
+                )
+            }
+        }
+
+        // First run persists all 40 page units before sending; the first upload is
+        // retryable so the run stops with all 40 page units pending.
+        val first = engine(backend, store, transport, ids()).sync(
+            longWindow, listOf("HeartRateRecord"), emptyList()
+        )
+        assertEquals("upload_retry_pending", first.blockingReason)
+        assertEquals(40, pendingAtFirstSend)
+        assertEquals(40, store.pending.size)
+        assertEquals(0, first.counts["complete"] ?: 0)
+        assertEquals(1000, backend.maxRecordsPerCallback)
+        assertEquals(40, backend.pagesEmitted)
+        assertEquals(1, backend.readCalls)
+        assertTrue("each page must be spooled before the next read", backend.spooledBeforeNextRead)
+        assertEquals(0, store.allPendingCalls)
+
+        // Spool page bodies were materialised strictly one at a time: each get is
+        // followed by its delete before the next get.
+        val readsAndDeletes = store.spoolEvents.filter { it.startsWith("get:") || it.startsWith("delete:") }
+        assertEquals(80, readsAndDeletes.size)
+        for (index in readsAndDeletes.indices step 2) {
+            val get = readsAndDeletes[index]
+            val delete = readsAndDeletes[index + 1]
+            assertEquals("get:", get.take(4))
+            assertEquals("delete:" + get.removePrefix("get:"), delete)
+        }
+
+        // Second run replays the persisted 40-page scan one body at a time, without
+        // re-reading the provider and without ever calling allPending().
+        failAllSends = false
+        recordReplayEvents = true
+        store.pendingLoadListener = { replayEvents.add("load") }
+        store.pendingLoads.clear()
+        sends = 0
+        val replayReport = engine(backend, store, transport, ids()).sync(
+            longWindow, listOf("HeartRateRecord"), emptyList()
+        )
+
+        assertEquals(0, store.allPendingCalls)
+        assertEquals("complete pending scan must replay without re-reading", 1, backend.readCalls)
+        assertEquals(40, store.pendingLoads.size)
+        assertEquals(80, replayEvents.size)
+        for (index in replayEvents.indices step 2) {
+            assertEquals("load", replayEvents[index])
+            assertEquals("send", replayEvents[index + 1])
+        }
+        assertEquals(40, sends)
+        assertEquals(40, pageSummaries.size)
+        assertEquals(1000, maxRecordsInSentPage)
+        assertEquals((1..40).toList(), pageSummaries.map { it.first })
+        assertTrue(pageSummaries.all { it.second == 40 })
+        assertEquals(40_000, pageSummaries.sumOf { it.third })
+        assertEquals(1, scans.size)
+        assertEquals(40, requestIds.size)
+        assertEquals(40_000, recordIds.size)
+        assertEquals(40_000, recordHashes.size)
+
+        // Digest behaviour unchanged: the server digest from the last page is the
+        // window-digest of all 40,000 records and is stored on the window state.
+        val expectedDigest = CanonicalJson.sha256Hex(
+            CanonicalJson.canonical(
+                JsonArray().apply { recordHashes.sorted().forEach { add(it) } }
+            )
+        )
+        assertEquals(expectedDigest, store.windows[windowKey]?.lastGoodDigest)
+        assertEquals("succeeded", replayReport.overallStatus())
+        assertEquals(40, replayReport.counts["complete"])
+        assertEquals(40, replayReport.receipts.size)
+        assertTrue(store.pending.isEmpty())
+        assertTrue(store.spool.isEmpty())
+    }
+
+    @Test
+    fun unreadableTypeIsReportedFailedWhileOtherTypesComplete() = runBlocking {
+        val modes = listOf("throw", "failed", "permission_denied")
+        for (mode in modes) {
+            val store = MemoryStore()
+            val backend = FakeBackend(
+                granted = setOf(
+                    "android.permission.health.READ_SLEEP",
+                    "android.permission.health.READ_NUTRITION",
+                ),
+                reads = mutableMapOf(
+                    "SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord)),
+                    "NutritionRecord" to TypeRead.NoData(
+                        if (mode == "permission_denied") "permission_denied" else "failed"
+                    ),
+                ),
+                throwType = if (mode == "throw") "NutritionRecord" else null,
+                throwError = OutOfMemoryError("oom"),
+            )
+            val transport = FakeTransport()
+            val report = engine(backend, store, transport, ids()).sync(
+                window, listOf("SleepSessionRecord", "NutritionRecord"), emptyList()
+            )
+
+            assertTrue(
+                "$mode: the other requested type must still finish",
+                report.units.any { it.type == "SleepSessionRecord" && it.state == "complete" },
+            )
+            assertTrue(
+                "$mode: failing type must be reported failed",
+                report.units.any {
+                    it.type == "NutritionRecord" &&
+                        it.state == if (mode == "permission_denied") "permission_denied" else "failed"
+                },
+            )
+            assertEquals("failed_types=NutritionRecord:1", report.failedTypesReason())
+            assertEquals("partial", report.overallStatus())
+            assertNull(
+                "$mode: a failed read must never advance the last-good digest",
+                store.windows["NutritionRecord|${window.startIso}|${window.endIso}"]?.lastGoodDigest,
+            )
+            val nutritionBody = transport.sent
+                .map { JsonParser.parseString(it).asJsonObject }
+                .first { it.get("type").asString == "NutritionRecord" }
+            assertFalse("$mode: failure must not carry records/zero/deletes", nutritionBody.has("records"))
+            assertNotEquals("complete", nutritionBody.get("state").asString)
+            assertTrue("$mode: no pending work must remain", store.pending.isEmpty())
+            assertEquals("$mode: no spool must remain", 0, store.spool.size)
+        }
+    }
+
+    private suspend fun seedIncompletePageScan(store: MemoryStore, windowKey: String, window: Window) {
+        store.putWindow(
+            Hc2WindowState(
+                key = windowKey,
+                type = "HeartRateRecord",
+                startIso = window.startIso,
+                endIso = window.endIso,
+                lastGoodDigest = "stale-digest",
+                lastGoodAt = 5,
+                lastState = "complete",
+            )
+        )
+        for (number in 1..4) {
+            store.putPending(
+                Hc2PendingUnit(
+                    requestId = "stale-page-$number",
+                    type = "HeartRateRecord",
+                    kind = "page",
+                    windowKey = windowKey,
+                    bodyJson = "{}",
+                    recordCount = 1000,
+                    scan = "partial-scan",
+                    pageNo = number,
+                    pageTotal = 6,
+                    createdAt = number.toLong(),
+                )
+            )
+        }
+    }
+
+    private fun fixedDigestTransport(digest: String): Hc2Transport = object : Hc2Transport {
+        override suspend fun sendUnit(canonicalBody: String): SendResult {
+            val obj = JsonParser.parseString(canonicalBody).asJsonObject
+            val page = obj.getAsJsonObject("page")
+            val number = page.get("number").asInt
+            val total = page.get("total").asInt
+            val records = obj.getAsJsonArray("records")
+            return SendResult.Accepted(
+                receipt = "receipt-$number",
+                state = "page",
+                digest = if (number == total) digest else null,
+                counts = mapOf("stored" to records.size()),
+                projection = "capture_only",
+            )
+        }
+    }
+
+    @Test
+    fun interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow() = runBlocking {
+        val store = MemoryStore()
+        val window = Window(
+            Instant.parse("2026-11-07T00:00:00Z"),
+            Instant.parse("2026-11-08T00:00:00Z"),
+        )
+        val windowKey = "HeartRateRecord|${window.startIso}|${window.endIso}"
+        val backend = StreamingHeartRateBackend(store, totalRecords = 6_000)
+        // Cancellation (the 10-minute Worker cancel this PR targets) mid page-body persist.
+        store.failPendingPageNo = 5
+        store.failPendingError = CancellationException("cancelled mid-persist")
+        var thrown: Throwable? = null
+        try {
+            engine(backend, store, FakeTransport(), ids()).sync(
+                window, listOf("HeartRateRecord"), emptyList()
+            )
+        } catch (error: Throwable) {
+            thrown = error
+        }
+        assertTrue(thrown is CancellationException)
+        assertEquals("no partial page units may remain", 0, store.pending.size)
+        assertTrue("raw spool must be dropped", store.spool.isEmpty())
+        assertNull("no window state may be marked complete", store.windows[windowKey])
+
+        // The next sync re-reads the whole window and stores all 6 pages before acking complete.
+        store.failPendingPageNo = null
+        val freshBackend = StreamingHeartRateBackend(store, totalRecords = 6_000)
+        val report = engine(freshBackend, store, fixedDigestTransport("window-digest-6-pages"), ids()).sync(
+            window, listOf("HeartRateRecord"), emptyList()
+        )
+        assertEquals(1, freshBackend.readCalls)
+        assertEquals(6, freshBackend.pagesEmitted)
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals(6, report.counts["complete"])
+        assertEquals(6, report.units.count { it.type == "HeartRateRecord" && it.state == "complete" })
+        assertTrue(store.pending.isEmpty())
+        assertEquals("window-digest-6-pages", store.windows[windowKey]?.lastGoodDigest)
+    }
+
+    @Test
+    fun incompletePersistedPageScanIsNeverReplayedAsComplete() = runBlocking {
+        val window = Window(
+            Instant.parse("2026-11-07T00:00:00Z"),
+            Instant.parse("2026-11-08T00:00:00Z"),
+        )
+        val windowKey = "HeartRateRecord|${window.startIso}|${window.endIso}"
+
+        // A crash can leave k < N page units with no cleanup; replay must not treat them as the window.
+        val store = MemoryStore()
+        seedIncompletePageScan(store, windowKey, window)
+        val reuseTransport = FakeTransport()
+        val failingBackend = FakeBackend(
+            granted = setOf("android.permission.health.READ_HEART_RATE"),
+            reads = mutableMapOf("HeartRateRecord" to TypeRead.NoData("failed")),
+        )
+        val failed = engine(failingBackend, store, reuseTransport, ids()).sync(
+            window, listOf("HeartRateRecord"), emptyList()
+        )
+        assertEquals(
+            "incomplete scan must be dropped and re-read instead of replayed as complete",
+            listOf("read:HeartRateRecord"),
+            failingBackend.events,
+        )
+        assertTrue("stale page bodies must never be sent", reuseTransport.sent.none { it == "{}" })
+        assertEquals(0, failed.counts["complete"] ?: 0)
+        assertEquals(1, failed.units.count { it.type == "HeartRateRecord" && it.state == "failed" })
+        assertEquals("failed", failed.overallStatus())
+        assertEquals("failed_types=HeartRateRecord:1", failed.failedTypesReason())
+        assertTrue(store.pending.isEmpty())
+        assertNull("stale baseline of an incomplete scan must be cleared", store.windows[windowKey]?.lastGoodDigest)
+        assertNotEquals("complete", store.windows[windowKey]?.lastState)
+
+        // When the re-read succeeds, all N pages are stored and the window becomes complete.
+        val store2 = MemoryStore()
+        seedIncompletePageScan(store2, windowKey, window)
+        val backend = StreamingHeartRateBackend(store2, totalRecords = 6_000)
+        val report = engine(backend, store2, fixedDigestTransport("window-digest-6-pages"), ids()).sync(
+            window, listOf("HeartRateRecord"), emptyList()
+        )
+        assertEquals(1, backend.readCalls)
+        assertEquals(6, backend.pagesEmitted)
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals(6, report.counts["complete"])
+        assertTrue(store2.pending.isEmpty())
+        assertEquals("window-digest-6-pages", store2.windows[windowKey]?.lastGoodDigest)
     }
 }

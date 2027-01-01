@@ -14,8 +14,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         Hc2WindowState::class,
         Hc2ChangeToken::class,
         Hc2PendingAck::class,
+        Hc2SpoolPage::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -59,13 +60,26 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Additive v2 -> v3: transient bounded read spool; no existing table touched. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_read_spool` (" +
+                        "`id` TEXT NOT NULL, `scan` TEXT NOT NULL, `pageNo` INTEGER NOT NULL, " +
+                        "`type` TEXT NOT NULL, `recordsJson` TEXT NOT NULL, " +
+                        "`recordCount` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`id`))"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "watchdog_bridge_db"
-                ).addMigrations(MIGRATION_1_2).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
                 INSTANCE = instance
                 instance
             }

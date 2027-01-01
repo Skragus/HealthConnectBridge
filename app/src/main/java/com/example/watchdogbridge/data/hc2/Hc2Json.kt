@@ -28,6 +28,15 @@ object Hc2Json {
 
     fun recordTree(record: Any): JsonElement = gson.toJsonTree(record)
 
+    /** Deterministic per-record sort key (metadata.id); empty string when absent. */
+    fun recordId(element: JsonElement): String {
+        if (!element.isJsonObject) return ""
+        val metadata = element.asJsonObject.get("metadata")
+        if (metadata == null || !metadata.isJsonObject) return ""
+        val id = metadata.asJsonObject.get("id") ?: return ""
+        return if (id.isJsonPrimitive) id.asString else ""
+    }
+
     private fun base(
         type: String,
         requestId: String,

@@ -1,8 +1,15 @@
 package com.example.watchdogbridge.data.hc2
 
 import com.example.watchdogbridge.data.local.Hc2PendingUnit
+import com.example.watchdogbridge.data.local.Hc2SpoolPage
 import com.example.watchdogbridge.data.local.Hc2WindowState
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
+import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.UUID
 import kotlin.math.ceil
@@ -94,6 +101,15 @@ class Hc2SyncEngine(
             put("records_stored", recordsStored)
             put("records_unchanged", recordsUnchanged)
         }
+
+        /** C12-shaped blocking reason from the failing units recorded so far. */
+        fun failedTypesReason(): String? {
+            val failing = units.filter { it.state in SyncReport.FAILURE_STATES }
+                .groupingBy { it.type }.eachCount()
+                .toSortedMap()
+            if (failing.isEmpty()) return null
+            return "failed_types=" + failing.entries.joinToString(",") { "${it.key}:${it.value}" }
+        }
     }
 
     private fun windowKey(type: String, window: Window): String =
@@ -112,18 +128,85 @@ class Hc2SyncEngine(
         val run = Run(startedAt)
         val replayedTypes = mutableSetOf<String>()
         val needsReread = mutableSetOf<String>()
-        for (pending in store.allPending()) {
-            if (run.authRejected) break
-            val allowed = pending.type in types ||
-                (pending.type == AGGREGATE_TYPE && aggregateDays.isNotEmpty())
-            if (!allowed) continue
-            if (fullRead && pending.kind == "confirm") {
-                // A full read resends records; an unaccepted digest confirm is dropped.
-                store.deletePending(pending.requestId)
+        // No read spool from an interrupted run may be reused; pending units are the durable source.
+        store.clearSpool()
+        val pendingMetas = store.allPendingMeta().filter { meta ->
+            meta.type in types || (meta.type == AGGREGATE_TYPE && aggregateDays.isNotEmpty())
+        }
+        val pageGroups = pendingMetas.filter { it.kind == "page" }.groupBy { it.scan ?: "" }
+        val completeScans = mutableSetOf<String>()
+        for ((scan, group) in pageGroups) {
+            val totals = group.mapNotNull { it.pageTotal }.distinct()
+            val numbers = group.mapNotNull { it.pageNo }
+            val total = totals.singleOrNull()
+            val complete = scan.isNotBlank() &&
+                group.all { it.kind == "page" && it.pageNo != null && it.pageTotal != null } &&
+                total != null && total in 1..MAX_PAGES &&
+                group.size == total && numbers.size == total &&
+                numbers.toSet() == (1..total).toSet()
+            if (complete) {
+                completeScans.add(scan)
                 continue
             }
+            // An incomplete persisted page scan (interrupted persist or crash) is never
+            // replayed as a complete window: drop its units, invalidate its baseline and
+            // force a fresh bounded read of the window instead of counting it complete.
+            if (scan.isNotBlank()) {
+                store.deletePendingForScan(scan)
+            } else {
+                group.forEach { store.deletePending(it.requestId) }
+            }
+            val windowKey = group.first().windowKey
+            val previous = store.window(windowKey)
+            if (previous != null) {
+                store.putWindow(
+                    previous.copy(
+                        lastGoodDigest = null,
+                        lastGoodAt = null,
+                        lastState = "incomplete_scan",
+                        lastAttemptAt = epochMillis(),
+                        failureCount = previous.failureCount + 1,
+                    )
+                )
+            }
+            needsReread.add(group.first().type)
+        }
+        val emittedScans = mutableSetOf<String>()
+        val replayMetas = mutableListOf<PendingUnitMeta>()
+        for (meta in pendingMetas) {
+            if (meta.kind == "page") {
+                val scan = meta.scan ?: continue
+                if (scan !in completeScans) continue
+                if (emittedScans.add(scan)) {
+                    replayMetas.addAll(pageGroups.getValue(scan).sortedBy { it.pageNo ?: Int.MAX_VALUE })
+                }
+            } else {
+                replayMetas.add(meta)
+            }
+        }
+        for (meta in replayMetas) {
+            if (run.authRejected) break
+            if (fullRead && meta.kind == "confirm") {
+                // A full read resends records; an unaccepted digest confirm is dropped.
+                store.deletePending(meta.requestId)
+                continue
+            }
+            // Load one persisted body at a time so a large paged scan never
+            // materialises every page body in heap during replay.
+            val pending = store.pending(meta.requestId) ?: continue
             replayedTypes.add(pending.type)
-            when (deliver(pending, run)) {
+            val outcome = try {
+                deliver(pending, run)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                run.record(UnitSummary(pending.type, "failed", pending.recordCount, null, false))
+                if (run.blocking == null) {
+                    run.blocking = run.failedTypesReason() ?: "failed_types=${pending.type}:1"
+                }
+                Outcome.STOP_TYPE
+            }
+            when (outcome) {
                 Outcome.REREAD -> if (pending.kind == "confirm") needsReread.add(pending.type)
                 Outcome.STOPPED -> break
                 else -> Unit
@@ -132,11 +215,32 @@ class Hc2SyncEngine(
         for (type in types) {
             if (run.authRejected) break
             if (type in replayedTypes && type !in needsReread) continue
-            syncRecordType(type, window, run, forceFresh = fullRead || type in needsReread)
+            try {
+                syncRecordType(type, window, run, forceFresh = fullRead || type in needsReread)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                // One unreadable type (including an Error such as OutOfMemoryError)
+                // is reported failed; the remaining requested types still finish.
+                reportTypeFailure(type, window, run, error)
+            }
         }
         if (aggregateDays.isNotEmpty() && AGGREGATE_TYPE !in types) {
             val skip = AGGREGATE_TYPE in replayedTypes && AGGREGATE_TYPE !in needsReread
-            if (!skip) syncAggregates(aggregateDays, run, forceFresh = fullRead)
+            if (!skip) {
+                try {
+                    syncAggregates(aggregateDays, run, forceFresh = fullRead)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    reportTypeFailure(
+                        AGGREGATE_TYPE,
+                        Window(aggregateDays.first().start, aggregateDays.last().end),
+                        run,
+                        error,
+                    )
+                }
+            }
         }
         val completedAt = now()
         return SyncReport(
@@ -329,9 +433,29 @@ class Hc2SyncEngine(
         } else {
             store.deleteToken(type)
         }
-        val read = backend.readRecords(type, window.start, window.end)
+        val sink = StreamSink(type)
+        val read = try {
+            backend.readRecordsBounded(type, window.start, window.end) { page -> sink.accept(page) }
+        } catch (cancelled: CancellationException) {
+            sink.cleanup()
+            throw cancelled
+        } catch (error: Throwable) {
+            sink.cleanup()
+            throw error
+        }
         when (read) {
             is TypeRead.NoData -> {
+                if (read.state == "failed") {
+                    // A multi-page stream that failed after one small page still
+                    // reports a partial read over the actual subrange, never zero.
+                    val recovered = sink.takeSmallRecords()
+                    if (recovered != null) {
+                        val bounds = recordBounds(recovered, window.start, window.end)
+                        sendPartial(type, window, key, recovered, bounds.first, bounds.second, capturedAt, run)
+                        return
+                    }
+                }
+                sink.cleanup()
                 when (read.state) {
                     in STOP_STATES -> {
                         if (read.state in PERMANENT_STOP) store.deleteToken(type)
@@ -356,39 +480,17 @@ class Hc2SyncEngine(
                 return
             }
             is TypeRead.Partial -> {
-                if (read.records.isEmpty() || read.records.size > MAX_UNIT_RECORDS) {
-                    val id = newId()
-                    val unit = Hc2PendingUnit(
-                        requestId = id,
-                        type = type,
-                        kind = "failed",
-                        windowKey = key,
-                        bodyJson = Hc2Json.failedUnit(
-                            type, id, backend.epoch, backend.deviceId, capturedAt, window
-                        ),
-                        recordCount = 0,
-                        createdAt = epochMillis(),
-                    )
-                    sendNew(unit, run)
-                    return
-                }
-                val id = newId()
-                val unit = Hc2PendingUnit(
-                    requestId = id,
-                    type = type,
-                    kind = "partial",
-                    windowKey = key,
-                    bodyJson = Hc2Json.recordsUnit(
-                        type, id, backend.epoch, backend.deviceId, capturedAt, window,
-                        "partial", read.records, read.actualStart, read.actualEnd
-                    ),
-                    recordCount = read.records.size,
-                    createdAt = epochMillis(),
+                sink.cleanup()
+                sendPartial(
+                    type, window, key, read.records, read.actualStart, read.actualEnd, capturedAt, run
                 )
-                sendNew(unit, run)
                 return
             }
+            is TypeRead.Streamed -> {
+                if (!sendStreamed(type, window, key, sink, read, capturedAt, run)) return
+            }
             is TypeRead.Complete -> {
+                sink.cleanup()
                 val records = read.records
                 if (records.size > MAX_UNIT_RECORDS) {
                     if (!sendPaged(type, window, key, records, capturedAt, run)) return
@@ -427,7 +529,7 @@ class Hc2SyncEngine(
         if (run.authRejected || run.blocking == "request_conflict_identity" || run.blocking == "page_conflict") return
         // Fail closed: any pending unit of this type (window, page, partial, confirm,
         // delete, failed, stop:*) is unaccepted work; never drain past it.
-        if (store.pendingForType(type).isNotEmpty()) return
+        if (store.hasPendingForType(type)) return
         if (type in CHANGES_TYPES) drainDeletes(type, window, token, run)
     }
 
@@ -453,6 +555,263 @@ class Hc2SyncEngine(
             createdAt = epochMillis(),
         )
         return sendNew(unit, run)
+    }
+
+    /** Bounded transient spool sink: one provider page at a time, persisted before the next read. */
+    private inner class StreamSink(private val type: String) {
+        var scan: String? = null
+            private set
+        var pageCount = 0
+            private set
+        var recordCount = 0
+            private set
+
+        suspend fun accept(page: List<JsonElement>) {
+            val currentScan = scan ?: newId().also { scan = it }
+            pageCount++
+            recordCount += page.size
+            val sorted = page.sortedBy { Hc2Json.recordId(it) }
+            val array = JsonArray()
+            sorted.forEach { array.add(it) }
+            store.putSpoolPage(
+                Hc2SpoolPage(
+                    id = "$currentScan:$pageCount",
+                    scan = currentScan,
+                    pageNo = pageCount,
+                    type = type,
+                    recordsJson = CanonicalJson.canonical(array),
+                    recordCount = sorted.size,
+                    createdAt = epochMillis() + pageCount,
+                )
+            )
+        }
+
+        suspend fun cleanup() {
+            scan?.let { store.deleteSpool(it) }
+        }
+
+        /** Materialise a bounded (<= MAX_UNIT_RECORDS) streamed read after a failure; null when too large. */
+        suspend fun takeSmallRecords(): List<JsonElement>? {
+            if (pageCount == 0 || recordCount > MAX_UNIT_RECORDS) return null
+            val currentScan = scan ?: return null
+            val records = mutableListOf<JsonElement>()
+            for (number in 1..pageCount) {
+                val page = store.spoolPage(currentScan, number) ?: return null
+                val parsed = try {
+                    JsonParser.parseString(page.recordsJson)
+                } catch (_: Exception) {
+                    return null
+                }
+                if (!parsed.isJsonArray) return null
+                parsed.asJsonArray.forEach { records.add(it) }
+            }
+            cleanup()
+            return records
+        }
+    }
+
+    private suspend fun sendStreamed(
+        type: String,
+        window: Window,
+        key: String,
+        sink: StreamSink,
+        read: TypeRead.Streamed,
+        capturedAt: Instant,
+        run: Run,
+    ): Boolean {
+        if (sink.pageCount == 0 || sink.pageCount != read.pageCount || sink.recordCount != read.recordCount) {
+            sink.cleanup()
+            throw IllegalStateException("streamed read spool mismatch")
+        }
+        val total = sink.pageCount
+        if (total > MAX_PAGES) {
+            sink.cleanup()
+            run.blocking = "too_many_records"
+            val id = newId()
+            val unit = Hc2PendingUnit(
+                requestId = id,
+                type = type,
+                kind = "failed",
+                windowKey = key,
+                bodyJson = Hc2Json.failedUnit(
+                    type, id, backend.epoch, backend.deviceId, capturedAt, window
+                ),
+                recordCount = 0,
+                createdAt = epochMillis(),
+            )
+            sendNew(unit, run)
+            return false
+        }
+        val scan = sink.scan ?: throw IllegalStateException("missing spool scan")
+        val ids = mutableListOf<String>()
+        try {
+            for (number in 1..total) {
+                val spooled = store.spoolPage(scan, number)
+                    ?: throw IllegalStateException("missing spool page $number")
+                val parsed = JsonParser.parseString(spooled.recordsJson)
+                val records = if (parsed.isJsonArray) parsed.asJsonArray.toList() else emptyList()
+                val id = newId()
+                val unit = Hc2PendingUnit(
+                    requestId = id,
+                    type = type,
+                    kind = "page",
+                    windowKey = key,
+                    bodyJson = Hc2Json.pageUnit(
+                        type, id, backend.epoch, backend.deviceId, capturedAt, window,
+                        scan, number, total, records
+                    ),
+                    recordCount = records.size,
+                    scan = scan,
+                    pageNo = number,
+                    pageTotal = total,
+                    createdAt = epochMillis() + number - 1,
+                )
+                // Persist each page body before materialising the next spool page.
+                store.putPending(unit)
+                store.deleteSpoolPage(scan, number)
+                ids.add(id)
+            }
+        } catch (cancelled: CancellationException) {
+            // No partial page set may survive an interrupted persist: drop the units
+            // already written for this scan so replay cannot mistake them for the window.
+            withContext(NonCancellable) {
+                try { store.deletePendingForScan(scan) } catch (_: Throwable) {}
+                try { store.deleteSpool(scan) } catch (_: Throwable) {}
+            }
+            throw cancelled
+        } catch (error: Throwable) {
+            try { store.deletePendingForScan(scan) } catch (_: Throwable) {}
+            try { store.deleteSpool(scan) } catch (_: Throwable) {}
+            throw error
+        }
+        store.deleteSpool(scan)
+        // Every page body is persisted in Room before the first send; send one at a time.
+        for (id in ids) {
+            val unit = store.pending(id) ?: continue
+            when (deliver(unit, run)) {
+                Outcome.DONE -> Unit
+                else -> return false
+            }
+        }
+        return true
+    }
+
+    private suspend fun sendPartial(
+        type: String,
+        window: Window,
+        key: String,
+        records: List<JsonElement>,
+        actualStart: Instant,
+        actualEnd: Instant,
+        capturedAt: Instant,
+        run: Run,
+    ) {
+        if (records.isEmpty() || records.size > MAX_UNIT_RECORDS) {
+            val id = newId()
+            val unit = Hc2PendingUnit(
+                requestId = id,
+                type = type,
+                kind = "failed",
+                windowKey = key,
+                bodyJson = Hc2Json.failedUnit(
+                    type, id, backend.epoch, backend.deviceId, capturedAt, window
+                ),
+                recordCount = 0,
+                createdAt = epochMillis(),
+            )
+            sendNew(unit, run)
+            return
+        }
+        val id = newId()
+        val unit = Hc2PendingUnit(
+            requestId = id,
+            type = type,
+            kind = "partial",
+            windowKey = key,
+            bodyJson = Hc2Json.recordsUnit(
+                type, id, backend.epoch, backend.deviceId, capturedAt, window,
+                "partial", records, actualStart, actualEnd
+            ),
+            recordCount = records.size,
+            createdAt = epochMillis(),
+        )
+        sendNew(unit, run)
+    }
+
+    private fun recordBounds(
+        records: List<JsonElement>,
+        start: Instant,
+        end: Instant,
+    ): Pair<Instant, Instant> {
+        var low: Instant? = null
+        var high: Instant? = null
+        for (element in records) {
+            if (!element.isJsonObject) continue
+            val obj = element.asJsonObject
+            val startText = obj.get("startTime")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: obj.get("time")?.takeIf { it.isJsonPrimitive }?.asString
+            val endText = obj.get("endTime")?.takeIf { it.isJsonPrimitive }?.asString ?: startText
+            val recordStart = try { startText?.let(Instant::parse) } catch (_: Exception) { null }
+            val recordEnd = try { endText?.let(Instant::parse) } catch (_: Exception) { null }
+            if (recordStart != null && (low == null || recordStart < low)) low = recordStart
+            if (recordEnd != null && (high == null || recordEnd > high)) high = recordEnd
+        }
+        val lo = maxOf(start, low ?: start)
+        val hi = minOf(end, high ?: end)
+        return if (lo < hi) lo to hi else start to end
+    }
+
+    /** Record one type as failed without touching its last-good digest or emitting zero/deletes. */
+    private suspend fun reportTypeFailure(
+        type: String,
+        window: Window,
+        run: Run,
+        error: Throwable,
+    ) {
+        if (error is CancellationException) throw error
+        val key = windowKey(type, window)
+        try {
+            val id = newId()
+            val unit = Hc2PendingUnit(
+                requestId = id,
+                type = type,
+                kind = "failed",
+                windowKey = key,
+                bodyJson = Hc2Json.failedUnit(
+                    type, id, backend.epoch, backend.deviceId, now(), window
+                ),
+                recordCount = 0,
+                createdAt = epochMillis(),
+            )
+            val outcome = sendNew(unit, run)
+            if (outcome != Outcome.DONE && run.blocking == null) {
+                run.blocking = run.failedTypesReason() ?: "failed_types=$type:1"
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (secondary: Throwable) {
+            if (secondary is CancellationException) throw secondary
+            // Even a secondary failure (e.g. OOM while spooling the failure body)
+            // must leave the type reported failed, never zeroed or deleted.
+            run.record(UnitSummary(type, "failed", 0, null, false))
+            try {
+                val previous = store.window(key)
+                if (previous != null) {
+                    store.putWindow(
+                        previous.copy(
+                            lastState = "failed",
+                            lastAttemptAt = epochMillis(),
+                            failureCount = previous.failureCount + 1,
+                        )
+                    )
+                }
+            } catch (storageError: Throwable) {
+                if (storageError is CancellationException) throw storageError
+            }
+            if (run.blocking == null) {
+                run.blocking = run.failedTypesReason() ?: "failed_types=$type:1"
+            }
+        }
     }
 
     private suspend fun sendPaged(
@@ -572,6 +931,7 @@ class Hc2SyncEngine(
         }
         for (day in days) {
             if (run.authRejected) return
+            try {
             val key = windowKey(AGGREGATE_TYPE, day)
             val previous = store.window(key)
             val capturedAt = now()
@@ -626,6 +986,11 @@ class Hc2SyncEngine(
                         sendFull(AGGREGATE_TYPE, day, key, records, capturedAt, run)
                     }
                 }
+            }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                reportTypeFailure(AGGREGATE_TYPE, day, run, error)
             }
         }
     }

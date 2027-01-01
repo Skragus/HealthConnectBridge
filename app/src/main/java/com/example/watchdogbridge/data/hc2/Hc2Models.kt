@@ -1,6 +1,7 @@
 package com.example.watchdogbridge.data.hc2
 
 import com.example.watchdogbridge.data.local.Hc2PendingUnit
+import com.example.watchdogbridge.data.local.Hc2SpoolPage
 import com.google.gson.JsonElement
 import java.time.Instant
 
@@ -46,6 +47,7 @@ fun iso(instant: Instant): String = instant.toString()
 
 /** Outcome of one type/window read from the phone's provider. */
 sealed class TypeRead {
+    /** Single bounded page (<= MAX_UNIT_RECORDS) held as one list. */
     data class Complete(val records: List<JsonElement>) : TypeRead()
     data class Partial(
         val records: List<JsonElement>,
@@ -53,6 +55,12 @@ sealed class TypeRead {
         val actualEnd: Instant,
     ) : TypeRead()
     data class NoData(val state: String) : TypeRead() // permission_denied/disabled/history_limited/unavailable/failed
+    /**
+     * Multi-page read streamed in bounded provider pages through
+     * [Hc2Backend.readRecordsBounded]'s onPage callback; the window was never
+     * materialised as one list in memory.
+     */
+    data class Streamed(val recordCount: Int, val pageCount: Int) : TypeRead()
 }
 
 sealed class AggregateRead {
@@ -67,11 +75,34 @@ data class ChangesDrain(
     val expired: Boolean,
 )
 
+/** Lightweight pending-unit identity for bounded one-at-a-time replay. */
+data class PendingUnitMeta(
+    val requestId: String,
+    val type: String,
+    val kind: String,
+    val windowKey: String,
+    val scan: String? = null,
+    val pageNo: Int? = null,
+    val pageTotal: Int? = null,
+)
+
 interface Hc2Backend {
     val deviceId: String
     val epoch: String
     suspend fun grantedPermissions(): Set<String>
-    suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead
+    /**
+     * Read one type/window in bounded provider pages. [onPage] receives at most
+     * MAX_UNIT_RECORDS records per call, in provider order, and is awaited
+     * before the next provider page is fetched. Single-page reads return
+     * [TypeRead.Complete]; multi-page reads invoke [onPage] for every page and
+     * return [TypeRead.Streamed] instead of collecting the window in memory.
+     */
+    suspend fun readRecordsBounded(
+        type: String,
+        start: Instant,
+        end: Instant,
+        onPage: suspend (List<JsonElement>) -> Unit,
+    ): TypeRead
     suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead
     suspend fun changesToken(type: String): String?
     suspend fun drainChanges(type: String, token: String): ChangesDrain
@@ -99,14 +130,26 @@ interface Hc2Transport {
 /** Persistent client-side state: spooled requests, window digests, change cursors. */
 interface Hc2Store {
     suspend fun allPending(): List<Hc2PendingUnit>
+    /** Replay metadata without loading every persisted body into memory. */
+    suspend fun allPendingMeta(): List<PendingUnitMeta>
+    suspend fun pending(requestId: String): Hc2PendingUnit?
     suspend fun pendingForType(type: String): List<Hc2PendingUnit>
+    suspend fun hasPendingForType(type: String): Boolean
     suspend fun putPending(unit: Hc2PendingUnit)
     suspend fun deletePending(requestId: String)
+    suspend fun deletePendingForScan(scan: String)
     suspend fun window(key: String): com.example.watchdogbridge.data.local.Hc2WindowState?
     suspend fun putWindow(state: com.example.watchdogbridge.data.local.Hc2WindowState)
     suspend fun token(type: String): String?
     suspend fun putToken(type: String, token: String, updatedAt: Long)
     suspend fun deleteToken(type: String)
+    // Transient bounded read spool: raw provider pages persisted one at a time.
+    suspend fun putSpoolPage(page: Hc2SpoolPage)
+    suspend fun spoolPageCount(scan: String): Int
+    suspend fun spoolPage(scan: String, pageNo: Int): Hc2SpoolPage?
+    suspend fun deleteSpoolPage(scan: String, pageNo: Int)
+    suspend fun deleteSpool(scan: String)
+    suspend fun clearSpool()
 }
 
 data class UnitSummary(
@@ -126,20 +169,46 @@ data class SyncReport(
     val blockingReason: String?,
     val receipts: List<String>,
 ) {
+    companion object {
+        /** Per-type states that mean the requested type could not be read/reported complete. */
+        val FAILURE_STATES = setOf(
+            "failed",
+            "partial",
+            "permission_denied",
+            "history_limited",
+            "unavailable",
+            "disabled",
+        )
+    }
+
+    /** Failing units per record type (counts are failing unit counts for that type). */
+    fun failingTypes(): Map<String, Int> =
+        units.filter { it.state in FAILURE_STATES }
+            .groupingBy { it.type }.eachCount()
+            .toSortedMap()
+
+    /** Stable blocking-reason text naming every failing type and its failing-unit count. */
+    fun failedTypesReason(): String? {
+        val failing = failingTypes()
+        if (failing.isEmpty()) return null
+        return "failed_types=" + failing.entries.joinToString(",") { "${it.key}:${it.value}" }
+    }
+
     /** succeeded / partial / failed for the remote-sync result contract. */
     fun overallStatus(): String {
         if (authRejected) return "failed"
         val complete = counts["complete"] ?: 0
         val unchanged = counts["unchanged"] ?: 0
         val failed = (counts["failed"] ?: 0) + (counts["partial"] ?: 0)
-        val noData = (counts["permission_denied"] ?: 0) + (counts["unavailable"] ?: 0) +
+        val limited = (counts["permission_denied"] ?: 0) + (counts["unavailable"] ?: 0) +
             (counts["history_limited"] ?: 0) + (counts["disabled"] ?: 0)
-        val acknowledged = complete + unchanged + noData
+        val failures = failed + limited
+        val acknowledged = complete + unchanged
         return when {
             blocked() -> "failed"
-            failed > 0 && acknowledged == 0 -> "failed"
-            failed > 0 -> "partial"
-            blockingReason != null && (complete + unchanged) == 0 -> "failed"
+            failures > 0 && acknowledged == 0 -> "failed"
+            failures > 0 -> "partial"
+            blockingReason != null && acknowledged == 0 -> "failed"
             acknowledged == 0 -> "failed"
             else -> "succeeded"
         }
