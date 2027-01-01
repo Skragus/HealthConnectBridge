@@ -38,6 +38,7 @@ import androidx.health.connect.client.request.ChangesTokenRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.export.EXPORT_CLIENT_PREFIX
 import com.google.gson.JsonElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -55,7 +56,25 @@ class HealthConnectHc2Backend(
     private val prefs: PreferencesRepository,
 ) : Hc2Backend {
     private val tag = "Hc2Backend"
+    private val appPackage = context.packageName
     private val client by lazy { HealthConnectClient.getOrCreate(context) }
+
+    companion object {
+        /**
+         * Own exported nutrition records (ContextKernel client ids or this app's
+         * own package) must never be read back and uploaded as inbound meals.
+         */
+        fun isOwnNutrition(metadataClientRecordId: String?, dataOriginPackage: String?, appPackage: String): Boolean {
+            if (metadataClientRecordId != null && metadataClientRecordId.startsWith(EXPORT_CLIENT_PREFIX)) return true
+            return appPackage.isNotBlank() && dataOriginPackage == appPackage
+        }
+
+        fun isOwnNutritionRecord(record: NutritionRecord, appPackage: String): Boolean =
+            isOwnNutrition(record.metadata.clientRecordId, record.metadata.dataOrigin?.packageName, appPackage)
+
+        fun filterOwnNutritionRecords(records: List<NutritionRecord>, appPackage: String): List<NutritionRecord> =
+            records.filterNot { isOwnNutritionRecord(it, appPackage) }
+    }
 
     override val deviceId: String get() = prefs.getDeviceId()
     override val epoch: String get() = prefs.getEpoch()
@@ -163,7 +182,15 @@ class HealthConnectHc2Backend(
                             pageToken = token,
                         )
                     )
-                    val elements = response.records
+                    val rawRecords = response.records
+                    val visibleRecords = if (kclass == NutritionRecord::class) {
+                        rawRecords.filterNot { record ->
+                            (record as? NutritionRecord)?.let { isOwnNutritionRecord(it, appPackage) } == true
+                        }
+                    } else {
+                        rawRecords
+                    }
+                    val elements = visibleRecords
                         .map { Hc2Json.recordTree(it) }
                         .sortedBy { Hc2Json.recordId(it) }
                     lastPageElements = elements

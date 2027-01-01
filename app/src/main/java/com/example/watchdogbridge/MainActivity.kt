@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private val health by lazy { HealthConnectRepository(applicationContext) }
     private val prefs by lazy { PreferencesRepository(applicationContext) }
     private var status by mutableStateOf("Historical sync runs every 6 hours")
+    private var exportStatus by mutableStateOf("")
     private var installedVersion by mutableStateOf("")
     private var availableUpdate by mutableStateOf<UpdateInfo?>(null)
     private var updateStatus by mutableStateOf("")
@@ -47,6 +49,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         status = SyncStatus.initialStatus(prefs.isHc2Configured())
+        exportStatus = prefs.exportStatusLine()
         installedVersion = UpdateManager.installedVersionLabel(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -61,6 +64,7 @@ class MainActivity : ComponentActivity() {
             var lookback by remember { mutableStateOf(prefs.getLookbackDays().toString()) }
             var key by remember { mutableStateOf(prefs.getApiKey()) }
             var v2key by remember { mutableStateOf(prefs.getV2ApiKey()) }
+            var exportEnabled by remember { mutableStateOf(prefs.isExportEnabled()) }
             var start by remember { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
             var end by remember { mutableStateOf(LocalDate.now().toString()) }
             WatchdogBridgeTheme {
@@ -73,6 +77,19 @@ class MainActivity : ComponentActivity() {
                         OutlinedTextField(value = lookback, onValueChange = { lookback = it }, label = { Text("Lookback days (1–30, includes today)") })
                         OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("API key (legacy, preserved; unused)") }, visualTransformation = PasswordVisualTransformation())
                         OutlinedTextField(value = v2key, onValueChange = { v2key = it }, label = { Text("hc/2 sync credential") }, visualTransformation = PasswordVisualTransformation())
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(
+                                checked = exportEnabled,
+                                onCheckedChange = { checked ->
+                                    exportEnabled = checked
+                                    prefs.setExportEnabled(checked)
+                                    exportStatus = prefs.exportStatusLine()
+                                    status = if (checked) "Meal export to Health Connect enabled" else "Meal export disabled"
+                                },
+                            )
+                            Text("Export meals to Health Connect (off by default)")
+                        }
+                        if (exportStatus.isNotBlank()) Text(exportStatus, style = MaterialTheme.typography.bodySmall)
                         Button(onClick = {
                             val days = lookback.toIntOrNull()
                             if (days == null || days !in 1..30) status = "Choose 1–30 lookback days"
@@ -180,6 +197,7 @@ class MainActivity : ComponentActivity() {
                 WorkManager.getInstance(applicationContext).getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get()
             }
             val active = infos.firstOrNull { !it.state.isFinished }
+            exportStatus = prefs.exportStatusLine()
             status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nTransport: ${SyncStatus.transport(prefs.isHc2Configured())}\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
         }
     }

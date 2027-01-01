@@ -136,10 +136,13 @@ class ContractInvariantsTest {
         assertFalse(database.contains("fallbackToDestructiveMigration"))
         assertTrue(database.contains("MIGRATION_1_2"))
         assertTrue(database.contains("MIGRATION_2_3"))
-        assertTrue("database builder must wire additive migrations 1->2 and 2->3",
-            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3)"))
+        assertTrue(database.contains("MIGRATION_3_4"))
+        assertTrue("database builder must wire additive migrations 1->2, 2->3 and 3->4",
+            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"))
         assertTrue("v2->v3 must only add the bounded read spool table",
             database.contains("hc2_read_spool"))
+        assertTrue("v3->v4 must only add the opt-in export queue tables",
+            database.contains("hc2_export_queue") && database.contains("hc2_exported_record"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
@@ -156,6 +159,39 @@ class ContractInvariantsTest {
                 Regex("""\b${Regex.escape(type)}::class\b""").containsMatchIn(source),
             )
         }
+    }
+
+    @Test
+    fun exportOutboundIsOptInHeaderBoundAndEchoSafe() {
+        val api = repoFile("app/src/main/java/com/example/watchdogbridge/data/export/ExportApi.kt")
+        assertTrue(api.contains("X-API-Key"))
+        assertTrue(api.contains("X-Source-ID"))
+        assertTrue(api.contains("\"watchdogbridge\""))
+        assertTrue(api.contains("api/hc-export/pending"))
+        assertTrue(api.contains("api/hc-export/receipts"))
+        assertTrue(api.contains("EXPORT_RECEIPT_LIMIT"))
+        assertTrue(api.contains("EXPORT_RECEIPT_MAX_BYTES"))
+        assertFalse("export transport must not log payloads or food names", api.contains("Log."))
+
+        val prefs = repoFile("app/src/main/java/com/example/watchdogbridge/data/PreferencesRepository.kt")
+        assertTrue("export switch must default OFF", prefs.contains("getBoolean(KEY_EXPORT_ENABLED, false)"))
+
+        val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
+        assertTrue(worker.contains("runExportPass("))
+        assertTrue(worker.contains("if (!prefs.isExportEnabled())"))
+        assertFalse("export logs must not include record JSON", worker.contains("status.recordJson"))
+
+        val manifest = repoFile("app/src/main/AndroidManifest.xml")
+        assertTrue(manifest.contains("android.permission.health.WRITE_NUTRITION"))
+        val repository = repoFile("app/src/main/java/com/example/watchdogbridge/data/HealthConnectRepository.kt")
+        assertTrue(repository.contains("getWritePermission(NutritionRecord::class)"))
+
+        val backend = repoFile("app/src/main/java/com/example/watchdogbridge/data/hc2/HealthConnectHc2Backend.kt")
+        assertTrue("inbound nutrition read must skip own records", backend.contains("isOwnNutritionRecord"))
+        assertTrue(backend.contains("EXPORT_CLIENT_PREFIX"))
+        assertTrue(backend.contains("kclass == NutritionRecord::class"))
+        val engine = repoFile("app/src/main/java/com/example/watchdogbridge/data/hc2/Hc2SyncEngine.kt")
+        assertTrue("hc/2 delete drain must filter own exported record ids", engine.contains("ownedRecordFilter"))
     }
 
     @Test

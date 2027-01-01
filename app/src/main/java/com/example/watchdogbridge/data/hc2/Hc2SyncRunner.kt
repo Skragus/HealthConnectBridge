@@ -3,6 +3,7 @@ package com.example.watchdogbridge.data.hc2
 import android.content.Context
 import com.example.healthconnectbridge.BuildConfig
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.export.RoomExportStore
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.data.local.Hc2PendingAck
 import com.example.watchdogbridge.network.Hc2Api
@@ -214,7 +215,13 @@ class Hc2SyncRunner(
             override suspend fun sendUnit(canonicalBody: String): SendResult =
                 api.sendUnit(canonicalBody)
         }
-        val engine = Hc2SyncEngine(backend, store, transport)
+        val exportStore = RoomExportStore(database)
+        val engine = Hc2SyncEngine(
+            backend,
+            store,
+            transport,
+            ownedRecordFilter = { ids -> exportStore.ownedRecordIds(ids) },
+        )
         val includeAggregates = "StepsRecord" in types
 
         if (remoteRequestId != null && datedRemote) {

@@ -1,7 +1,7 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **4.0.7** (`versionCode 12`). See
+Current source version: **4.0.8** (`versionCode 13`). See
 [HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
 sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the retired legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and
@@ -60,6 +60,39 @@ nutrition/weight/steps interpretation.
 - **Existing local identity is preserved across an in-place upgrade.** The app
   keeps the previous `device_id`, preferences (including the preserved,
   legacy-unused `api_key`), hc/2 settings and Room storage.
+
+## Opt-in meal export to Health Connect (4.0.8)
+
+A Settings switch **Export meals to Health Connect** (OFF by default) lets the
+bridge write ContextKernel-owned meals to Health Connect through the dedicated
+WRITE_NUTRITION permission. While off the export pass makes no export network
+call and no Health Connect write. When on, it runs in the same serialized
+worker right after inbound hc/2 sync and never fails, delays or alters inbound
+sync or its remote ack:
+
+- `GET /api/hc-export/pending?cursor=...&limit=<=100` (same `X-API-Key` and
+  `X-Source-ID: watchdogbridge` headers, same `BuildConfig.BASE_URL` root as
+  hc/2) returns pending `present`/`absent` items; every page is persisted in
+  the additive Room `hc2_export_queue` table before any write or receipt.
+- `present` items become `NutritionRecord`s with client id
+  `contextkernel:<entry uuid>`, `clientRecordVersion` = item version, manual
+  entry metadata, `+00:00` offsets, slot meal type, energy kcal and only known
+  macros (unknown macros are omitted, never zero); higher versions replace on
+  the same client id and an identical record at the same version is not
+  rewritten.
+- `absent` items delete by client record id; successfully written record ids
+  are kept in `hc2_exported_record` so inbound nutrition reads skip the bridge's
+  own records (client id prefix or own package) and own deletions never enter
+  the hc/2 delete upload path (C13).
+- `POST /api/hc-export/receipts` sends `written`/`deleted`/`rejected`/`retry`
+  in batches of at most 100 after each outcome is persisted; queue rows are
+  removed only after a 200. 401 stops the pass without a retry loop, 403
+  reports "permission missing", 429/provider quota stops and keeps the place,
+  and retries are bounded.
+- Refusing WRITE_NUTRITION leaves inbound sync working; Settings shows last
+  export attempt, status, waiting/failed counts and permission state (never
+  food names). Room 3 → 4 is additive with no destructive fallback. See
+  [HC2_SYNC.md](HC2_SYNC.md) 4.0.8 and [CONTRACT.md](CONTRACT.md) C13.
 
 ## Architecture
 

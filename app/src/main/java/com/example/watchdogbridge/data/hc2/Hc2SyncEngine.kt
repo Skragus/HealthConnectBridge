@@ -32,6 +32,8 @@ class Hc2SyncEngine(
     private val now: () -> Instant = { Instant.now() },
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val maxAttempts: Int = 2,
+    /** Looks up Health Connect record ids the bridge itself wrote (own deletions are never hc/2 deletes). */
+    private val ownedRecordFilter: (suspend (List<String>) -> Set<String>)? = null,
 ) {
     companion object {
         const val MAX_UNIT_RECORDS = 1000
@@ -887,7 +889,21 @@ class Hc2SyncEngine(
             run.blocking = "changes_token_expired"
             return
         }
-        val deletes = drain.deletedIds.distinct()
+        val rawDeletes = drain.deletedIds.distinct()
+        val owned: Set<String> = if (rawDeletes.isEmpty() || ownedRecordFilter == null) {
+            emptySet()
+        } else {
+            try {
+                ownedRecordFilter.invoke(rawDeletes)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // Fail closed: without the written-id lookup a phone deletion of our
+                // own exported record could be uploaded as a real ContextKernel withdrawal.
+                return
+            }
+        }
+        val deletes = rawDeletes.filterNot { it in owned }
         if (deletes.isEmpty()) {
             store.putToken(type, drain.nextToken, epochMillis())
             return

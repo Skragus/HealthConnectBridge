@@ -266,3 +266,82 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   Room migration keeping hc/2 rows. The separate raw-type recovery of the
   7 Nov–19 Dec gap from the protected pre-purge backup and the phone-side crash
   log/recheck remain owner/device steps (no device is attached to this build).
+
+## 4.0.8 — opt-in meal export to Health Connect
+
+Version 4.0.8 (`versionCode 13`). In-place signed update of
+`com.example.watchdogbridge`, same signing key, same package. Adds
+`android.permission.health.WRITE_NUTRITION` (requested through the existing
+PermissionController flow); refusing it leaves inbound hc/2 sync working. No
+new dependencies, no GPS, no extra scheduled syncs.
+
+- **Opt-in switch, OFF by default.** Settings gains **Export meals to Health
+  Connect** (`export_enabled`, default false). While off the export pass makes
+  no export network call and no Health Connect write; inbound sync is
+  unchanged. Settings also shows a one-line status: last attempt, status,
+  waiting/failed counts and permission state — never food names.
+- **Same serialized worker, isolated error boundary.** When enabled, the export
+  pass runs inside `HealthConnectDailyWorker` under the existing `syncMutex`
+  right after inbound hc/2 sync (and remote ack reporting). Its own try/catch
+  rethrows `CancellationException` only; network, permission, provider or typed
+  export errors are logged as counts/status only and never fail, delay or alter
+  inbound sync or its remote ack.
+- **Durable queue and endpoints.** `GET /api/hc-export/pending?cursor=...&limit<=100`
+  and `POST /api/hc-export/receipts` (same `BuildConfig.BASE_URL` root, same
+  `X-API-Key` and `X-Source-ID: watchdogbridge` headers; no payload/food-name
+  logging). `NutritionExportRunner` pages with the cursor (<=100 per page,
+  finite page bound, repeated-cursor stop), persists every fetched item in the
+  additive Room table `hc2_export_queue` before any Health Connect write or
+  receipt, then processes queued rows in bounded batches of 100:
+  - `present` → `NutritionRecord` with `clientRecordId = contextkernel:<entry
+    uuid>`, `clientRecordVersion = version`, manual-entry metadata, `+00:00`
+    offsets, slot meal type, kcal energy and only present macros (absent/null
+    macros stay `null`, never zero). Higher versions replace via Health
+    Connect's client-id/version rule; identical content hash at the same
+    version is not rewritten.
+  - `absent` → `deleteRecords(NutritionRecord::class, clientRecordIdsList=...)`
+    by client id; the receipt carries no `hc_record_id`.
+  - Successfully written Health Connect ids are retained in
+    `hc2_exported_record` (`hc_record_id -> client_record_id`).
+- **Receipts, stops and resume.** Per-item outcomes (`written`, `deleted`,
+  `rejected`, `retry` + `hc_record_id`/error) are persisted before receipts are
+  sent in batches of at most 100 and well under 1,000,000 bytes; queue rows are
+  removed only after a 200 response (`retry` rows stay for the next run, bounded
+  to 5 attempts before a `rejected` `retry_exhausted` receipt). Transient
+  provider failures (`IllegalStateException` such as data sync in progress,
+  `RemoteException`, `IOException` and other unknown provider errors) become
+  `retry`, never `rejected`; only record validation (`IllegalArgumentException`)
+  is a permanent rejection. Provider rate limits stop the pass, keep place and
+  never consume bounded attempts. 401 stops the pass without a retry loop; 403
+  reports a typed permission-missing status; 429
+  or provider quota/rate-limit stops and keeps persisted rows/place for the
+  next run. A crash at any point resumes from `hc2_export_queue` without
+  doubles (Health Connect client id + version dedupe) or gaps.
+- **Echo and own-deletion protections (C1/C5 stay true).**
+  `HealthConnectHc2Backend.readRecordsBounded` drops `NutritionRecord`s whose
+  `metadata.clientRecordId` starts with `contextkernel:` or whose data-origin
+  package is this app before page mapping/digest, so exported meals are never
+  re-uploaded as inbound meals. `Hc2SyncEngine.drainDeletes` filters deleted
+  record ids against the local written-record index through an injectable
+  `ownedRecordFilter` seam (default no-op for existing tests; production wired
+  through `RoomExportStore.ownedRecordIds`, fail-closed if the lookup fails), so
+  deleting one of our exported records on the phone is never uploaded as a
+  withdrawal of the ContextKernel entry.
+- **Room 3 → 4 additive migration.** Adds only `hc2_export_queue` and
+  `hc2_exported_record`; every existing hc/2, spool and legacy row survives with
+  no destructive fallback.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (113 tests at 4.0.8;
+  78 before, 35 added) covers the export
+  state machine (off/no calls, permission refusal, persist-before-write, exact
+  mapping and omitted unknown macros, version replace and identical no-churn,
+  delete by client id, all receipt states, receipt failure retention, 401/403,
+  429, provider rate limit without attempt consumption, cursor paging and <=100
+  receipt batches, repeated cursor/page bound, transient provider error
+  classification, crash-after-persist and crash-between-write-and-outcome
+  resume, Room-backed retry/rate-limit/resume, bounded retries, own-record
+  inbound skip), own-deletion filtering in
+  the hc/2 delete path, worker-level inbound non-interference, Room 3 → 4
+  migration keeping existing rows, and contract source guards. The real-meal
+  Samsung Health check (add/edit/delete) and granting `WRITE_NUTRITION` on the
+  phone remain owner/device residuals; the live ingest `nutrition_export`
+  domain grant is also an owner step.

@@ -186,6 +186,7 @@ class Hc2EngineTest {
         store: MemoryStore,
         transport: Hc2Transport,
         ids: Iterator<String>,
+        ownedRecordFilter: (suspend (List<String>) -> Set<String>)? = null,
     ): Hc2SyncEngine = Hc2SyncEngine(
         backend = backend,
         store = store,
@@ -193,6 +194,7 @@ class Hc2EngineTest {
         sleep = {},
         now = { Instant.parse("2026-09-13T03:00:00Z") },
         newId = { ids.next() },
+        ownedRecordFilter = ownedRecordFilter,
     )
 
     private fun ids(): Iterator<String> = generateSequence(1) { it + 1 }.map { "00000000-0000-0000-0000-%012d".format(it) }.iterator()
@@ -991,5 +993,70 @@ class Hc2EngineTest {
         assertEquals(6, report.counts["complete"])
         assertTrue(store2.pending.isEmpty())
         assertEquals("window-digest-6-pages", store2.windows[windowKey]?.lastGoodDigest)
+    }
+
+    @Test
+    fun ownExportedNutritionDeletionIsFilteredFromHc2DeleteUpload() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            granted = setOf("android.permission.health.READ_NUTRITION"),
+            reads = mutableMapOf("NutritionRecord" to TypeRead.Complete(emptyList())),
+            drain = { _, token -> ChangesDrain(emptyList(), listOf("hc-own", "hc-foreign"), "$token-next", false) },
+        )
+        val transport = FakeTransport()
+        val report = engine(
+            backend, store, transport, ids(),
+            ownedRecordFilter = { ids -> ids.filter { it == "hc-own" }.toSet() },
+        ).sync(window, listOf("NutritionRecord"), emptyList())
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals(2, transport.sent.size)
+        val deleteBody = JsonParser.parseString(transport.sent.last()).asJsonObject
+        val deleted = deleteBody.getAsJsonArray("records").map {
+            it.asJsonObject.get("delete").asString
+        }
+        assertEquals(
+            "a phone deletion of our own exported record must not be uploaded as a ContextKernel withdrawal",
+            listOf("hc-foreign"),
+            deleted,
+        )
+        assertEquals("t-1-next", store.tokens["NutritionRecord"])
+    }
+
+    @Test
+    fun ownOnlyNutritionDeletionsAdvanceCursorWithoutUploadingDeletes() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            granted = setOf("android.permission.health.READ_NUTRITION"),
+            reads = mutableMapOf("NutritionRecord" to TypeRead.Complete(emptyList())),
+            drain = { _, token -> ChangesDrain(emptyList(), listOf("hc-own-1", "hc-own-2"), "$token-next", false) },
+        )
+        val transport = FakeTransport()
+        val report = engine(
+            backend, store, transport, ids(),
+            ownedRecordFilter = { ids -> ids.toSet() },
+        ).sync(window, listOf("NutritionRecord"), emptyList())
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals("no delete unit for own records", 1, transport.sent.size)
+        // Cursor still advances once only own deletions were drained.
+        assertEquals("t-1-next", store.tokens["NutritionRecord"])
+    }
+
+    @Test
+    fun ownedFilterFailureFailsClosedAndKeepsChangesPlace() = runBlocking {
+        val store = MemoryStore()
+        val backend = FakeBackend(
+            granted = setOf("android.permission.health.READ_NUTRITION"),
+            reads = mutableMapOf("NutritionRecord" to TypeRead.Complete(emptyList())),
+            drain = { _, token -> ChangesDrain(emptyList(), listOf("hc-own"), "$token-next", false) },
+        )
+        val transport = FakeTransport()
+        val report = engine(
+            backend, store, transport, ids(),
+            ownedRecordFilter = { throw IllegalStateException("lookup unavailable") },
+        ).sync(window, listOf("NutritionRecord"), emptyList())
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals("no delete upload when own-record lookup fails", 1, transport.sent.size)
+        // Token stays at the pre-drain position so the deletion is reconsidered next run.
+        assertEquals("t-1", store.tokens["NutritionRecord"])
     }
 }

@@ -6,6 +6,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.SyncStatus
+import com.example.watchdogbridge.data.export.NutritionExportRunner
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
 import com.example.watchdogbridge.data.hc2.SyncReport
 import com.example.watchdogbridge.data.hc2.resolveRequestedTypes
@@ -42,6 +43,10 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         @Volatile
         internal var hc2RunnerFactory: (Context, PreferencesRepository, AppDatabase) -> Hc2SyncRunner =
             { context, prefs, database -> Hc2SyncRunner(context, prefs, database) }
+
+        @Volatile
+        internal var exportRunnerFactory: (Context, PreferencesRepository, AppDatabase) -> NutritionExportRunner =
+            { context, prefs, database -> NutritionExportRunner.defaultRunner(context, prefs, database) }
     }
 
     override suspend fun doWork(): Result = syncMutex.withLock {
@@ -124,10 +129,21 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             if (!outcome.needsRetry && !outcome.authRejected) {
                 prefs.setLastSyncRun(System.currentTimeMillis())
             }
-            when {
+            val inboundResult = when {
                 outcome.needsRetry -> Result.retry()
                 else -> Result.success()
             }
+            // Opt-in export pass runs right after inbound under the same serialized
+            // worker. Its own failure (network, permission, provider) never delays,
+            // fails or alters the inbound sync result or its remote ack.
+            try {
+                runExportPass(prefs, database)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w("Hc2Export", "export pass failed error_type=${error.javaClass.simpleName}")
+            }
+            return inboundResult
         } catch (cancelled: CancellationException) {
             // WorkManager cancelled the coroutine (e.g. 10-minute limit): persist a
             // durable terminal ack so the claimed request is not left silently
@@ -165,6 +181,31 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             }
             Result.failure()
         }
+    }
+
+    /** Export status is logged as counts/states only — never food names or contents. */
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun runExportPass(prefs: PreferencesRepository, database: AppDatabase) {
+        if (!prefs.isExportEnabled()) {
+            Log.i("Hc2Export", "export status=disabled")
+            return
+        }
+        val runner = exportRunnerFactory(applicationContext, prefs, database)
+        val status = runner.run(enabled = true)
+        prefs.setExportStatus(
+            attemptAt = System.currentTimeMillis(),
+            status = status.status,
+            waiting = status.waiting,
+            failed = status.failed,
+            permission = status.permission,
+        )
+        Log.i(
+            "Hc2Export",
+            "export status=${status.status} fetched=${status.fetched} written=${status.written} " +
+                "deleted=${status.deleted} rejected=${status.rejected} retry=${status.retry} " +
+                "receipts=${status.receiptsAccepted} waiting=${status.waiting} failed=${status.failed} " +
+                "permission=${status.permission}"
+        )
     }
 
     private suspend fun persistTerminalAck(
