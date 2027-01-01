@@ -6,6 +6,11 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android requires PACKAGE_USAGE_STATS for the app to be listed under
+         Settings > Usage access and for AppOps GET_USAGE_STATS to return
+         MODE_ALLOWED. The owner grants Usage Access manually; the permission
+         grants nothing by itself. No Accessibility access is declared. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
 
     <!-- Health Connect Permissions -->
     <uses-permission android:name="android.permission.health.READ_STEPS"/>

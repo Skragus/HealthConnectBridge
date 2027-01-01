@@ -21,6 +21,13 @@ class PreferencesRepository(context: Context) {
         private const val KEY_EXPORT_WAITING = "export_waiting"
         private const val KEY_EXPORT_FAILED = "export_failed"
         private const val KEY_EXPORT_PERMISSION = "export_permission"
+        private const val KEY_ACTIVITY_ENABLED = "activity_enabled"
+        private const val KEY_ACTIVITY_API_KEY = "api_key_activity"
+        private const val KEY_ACTIVITY_LAST_ATTEMPT = "activity_last_attempt"
+        private const val KEY_ACTIVITY_LAST_STATUS = "activity_last_status"
+        private const val KEY_ACTIVITY_CURSOR = "activity_cursor"
+        private const val KEY_ACTIVITY_PENDING = "activity_pending"
+        private const val KEY_ACTIVITY_STALLED = "activity_stalled"
     }
 
     fun getDeviceId(): String {
@@ -115,5 +122,51 @@ class PreferencesRepository(context: Context) {
         val status = getExportLastStatus().ifBlank { "not run" }
         return "Export: $status · last attempt: $last · waiting: ${getExportWaiting()} · " +
             "failed: ${getExportFailed()} · permission: ${getExportPermission()}"
+    }
+
+    /**
+     * Opt-in Android activity history switch; OFF by default (owner consent). While
+     * off there is no provider read, no upload and no spool write.
+     */
+    fun isActivityCollectionEnabled(): Boolean = sharedPreferences.getBoolean(KEY_ACTIVITY_ENABLED, false)
+
+    fun setActivityCollectionEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean(KEY_ACTIVITY_ENABLED, enabled).apply()
+    }
+
+    /** Dedicated device_activity producer credential; stored separately from api_key_v2. */
+    fun getActivityApiKey(): String = sharedPreferences.getString(KEY_ACTIVITY_API_KEY, null) ?: ""
+
+    fun setActivityApiKey(key: String) {
+        sharedPreferences.edit().putString(KEY_ACTIVITY_API_KEY, key.trim()).apply()
+    }
+
+    /** Last activity collection summary (counts/states only, never app names or event content). */
+    fun setActivityStatus(attemptAt: Long, status: String, cursorMs: Long, pending: Int, stalled: Int) {
+        sharedPreferences.edit()
+            .putLong(KEY_ACTIVITY_LAST_ATTEMPT, attemptAt)
+            .putString(KEY_ACTIVITY_LAST_STATUS, status)
+            .putLong(KEY_ACTIVITY_CURSOR, cursorMs)
+            .putInt(KEY_ACTIVITY_PENDING, pending)
+            .putInt(KEY_ACTIVITY_STALLED, stalled)
+            .apply()
+    }
+
+    fun getActivityLastAttempt(): Long = sharedPreferences.getLong(KEY_ACTIVITY_LAST_ATTEMPT, 0L)
+    fun getActivityLastStatus(): String = sharedPreferences.getString(KEY_ACTIVITY_LAST_STATUS, null) ?: ""
+    fun getActivityCursor(): Long = sharedPreferences.getLong(KEY_ACTIVITY_CURSOR, 0L)
+    fun getActivityPending(): Int = sharedPreferences.getInt(KEY_ACTIVITY_PENDING, 0)
+    fun getActivityStalled(): Int = sharedPreferences.getInt(KEY_ACTIVITY_STALLED, 0)
+
+    /** One-line UI activity status: counts/state only — never app names or event content. */
+    fun activityStatusLine(): String {
+        if (!isActivityCollectionEnabled()) return "Android activity history: off"
+        val last = getActivityLastAttempt().takeIf { it > 0 }
+            ?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "Never"
+        val status = getActivityLastStatus().ifBlank { "not run" }
+        val cursor = getActivityCursor().takeIf { it > 0 }
+            ?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "none"
+        return "Activity: $status · last attempt: $last · cursor: $cursor · " +
+            "pending batches: ${getActivityPending()} · stalled: ${getActivityStalled()}"
     }
 }

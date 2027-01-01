@@ -104,4 +104,37 @@ class ScheduleMigrationTest {
         assertEquals(refreshed, active.single().id)
         assertTrue(active.single().tags.contains("remote_claim:claim-2"))
     }
+
+    @Test fun activityScheduleIsSeparateSixHourUniqueJobAndKeepsOneAcrossRebootUpgrade() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val manager = testWorkManager(context)
+        // Reconcile runs on app start, reboot and app upgrade; it must keep ONE activity job.
+        WorkerUtil.reconcile(context)
+        WorkerUtil.reconcile(context)
+        WorkerUtil.scheduleActivityCollection(context)
+        Thread.sleep(300)
+        val activity = manager.getWorkInfosForUniqueWork(WorkerUtil.ACTIVITY_PERIODIC_NAME).get()
+            .filter { !it.state.isFinished }
+        assertEquals("exactly one periodic activity job after reboot/upgrade reconciliation", 1, activity.size)
+        assertTrue(activity.single().tags.contains("activity_collection"))
+        val health = manager.getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get()
+            .filter { !it.state.isFinished }
+        assertEquals(1, health.size)
+        assertNotEquals("activity and health are separate unique jobs", activity.single().id, health.single().id)
+
+        // Cancelling the health job never cancels the independent activity job.
+        manager.cancelUniqueWork(WorkerUtil.PERIODIC_NAME).result.get()
+        assertEquals(
+            1,
+            manager.getWorkInfosForUniqueWork(WorkerUtil.ACTIVITY_PERIODIC_NAME).get().filter { !it.state.isFinished }.size,
+        )
+
+        // Manual "Collect now" is its own deduplicated one-time job, not a health worker.
+        val first = WorkerUtil.enqueueActivityNow(context)
+        val second = WorkerUtil.enqueueActivityNow(context)
+        assertEquals(first, second)
+        val manual = manager.getWorkInfosByTag("activity_collection_manual").get().filter { !it.state.isFinished }
+        assertEquals(1, manual.size)
+        assertEquals(first, manual.single().id)
+    }
 }

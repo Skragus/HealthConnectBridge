@@ -137,12 +137,17 @@ class ContractInvariantsTest {
         assertTrue(database.contains("MIGRATION_1_2"))
         assertTrue(database.contains("MIGRATION_2_3"))
         assertTrue(database.contains("MIGRATION_3_4"))
-        assertTrue("database builder must wire additive migrations 1->2, 2->3 and 3->4",
-            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)"))
+        assertTrue(database.contains("MIGRATION_4_5"))
+        assertTrue("database builder must wire additive migrations 1->2, 2->3, 3->4 and 4->5",
+            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)"))
         assertTrue("v2->v3 must only add the bounded read spool table",
             database.contains("hc2_read_spool"))
         assertTrue("v3->v4 must only add the opt-in export queue tables",
             database.contains("hc2_export_queue") && database.contains("hc2_exported_record"))
+        assertTrue("v4->v5 must only add the opt-in activity tables",
+            database.contains("activity_spool") && database.contains("activity_window") &&
+                database.contains("activity_excluded_package") && database.contains("activity_state") &&
+                database.contains("activity_suppressed_window"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
@@ -192,6 +197,108 @@ class ContractInvariantsTest {
         assertTrue(backend.contains("kclass == NutritionRecord::class"))
         val engine = repoFile("app/src/main/java/com/example/watchdogbridge/data/hc2/Hc2SyncEngine.kt")
         assertTrue("hc/2 delete drain must filter own exported record ids", engine.contains("ownedRecordFilter"))
+    }
+
+    @Test
+    fun activityCollectionIsOptInPrivacyFilteredAndIndependentOfHealthSync() {
+        val prefs = repoFile("app/src/main/java/com/example/watchdogbridge/data/PreferencesRepository.kt")
+        assertTrue("activity switch must default OFF (owner consent)",
+            prefs.contains("getBoolean(KEY_ACTIVITY_ENABLED, false)"))
+        assertTrue("dedicated activity credential must be stored separately from api_key_v2",
+            prefs.contains("KEY_ACTIVITY_API_KEY = \"api_key_activity\""))
+        assertTrue("activity status line must stay counts/state only",
+            prefs.contains("pending batches:") && prefs.contains("stalled:"))
+
+        val api = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityApi.kt")
+        assertTrue(api.contains("X-API-Key"))
+        assertTrue(api.contains("v1/ingest/device-activity"))
+        assertTrue("parser must treat suppressed batches as terminal",
+            api.contains("ActivityPostResult.Suppressed"))
+        assertFalse("activity transport must not log payloads or credentials", api.contains("Log."))
+
+        val runner = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityCollectRunner.kt")
+        assertTrue("cursor advances only when every spooled batch was acknowledged",
+            runner.contains("spooledIds.all { it in drain.ackedIds }"))
+        assertTrue("cursor advance requires stored/replay acknowledgement",
+            runner.contains("drain.status == \"ok\""))
+        assertTrue("48-hour overlap is re-read", runner.contains("OVERLAP_MS"))
+        assertTrue("suppressed batches are dropped terminally", runner.contains("ActivityPostResult.Suppressed"))
+        assertTrue("only complete and expired windows are cursor-eligible; denied/unavailable/partial never advance",
+            runner.contains("it.state == \"complete\" || it.state == \"expired\""))
+        assertTrue("totals read failure must not be swallowed into an empty list",
+            runner.contains("rawTotals == null") && runner.contains("readState = \"unavailable\""))
+        assertTrue("expired check must consider any overlapping completed total period",
+            runner.contains("total.ms > 0 && total.startMs < window.endMs && total.endMs > window.startMs"))
+        assertTrue("stalled batches retry after a bounded cooldown",
+            runner.contains("STALLED_RETRY_MS") && runner.contains("store.releaseStalled(nowMs)"))
+        assertTrue("suppressed batches fence their windows durably",
+            runner.contains("putSuppressedWindows") && runner.contains("store.suppressedWindows()"))
+        assertTrue("off switch makes no store/provider/network call first", runner.contains("if (!enabled) return ActivityRunStatus(status = \"disabled\")"))
+
+        val source = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivitySource.kt")
+        assertTrue("totals lookbacks cover Android aggregate retention beyond the collection range",
+            source.contains("TotalsBuckets") && source.contains("WEEKLY_LOOKBACK_MS") &&
+                source.contains("MONTHLY_LOOKBACK_MS") && source.contains("YEARLY_LOOKBACK_MS"))
+        assertTrue("production aggregate read must return null on provider failure, never an empty list",
+            source.contains("override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>?"))
+        assertTrue("a missing UsageStatsManager is an explicit aggregate read failure",
+            source.contains("val manager = usage ?: return null"))
+        assertTrue("any bucket failure must fail the whole aggregate read",
+            source.contains("if (!collect(") && source.contains("): Boolean") && source.contains("?: return false"))
+        assertTrue("an out-of-range aggregate fails closed instead of being skipped",
+            source.contains("if (ms < 0 || ms > span) return false"))
+        assertFalse("collect must not swallow a failed aggregate query into an empty skip",
+            source.contains("} ?: return\n") || source.contains("} ?: return\r\n"))
+
+        val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/ActivityCollectWorker.kt")
+        assertTrue(worker.contains("if (!prefs.isActivityCollectionEnabled())"))
+        assertTrue(worker.contains("prefs.getActivityApiKey().isBlank()"))
+        assertFalse("activity worker must not share the health sync mutex/code path",
+            worker.contains("syncMutex") || worker.contains("runHc2(") || worker.contains("Hc2SyncRunner"))
+
+        val healthWorker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
+        assertFalse("health sync must never reference activity collection",
+            healthWorker.contains("ActivityCollect") || healthWorker.contains("data.activity"))
+
+        val workerUtil = repoFile("app/src/main/java/com/example/watchdogbridge/worker/WorkerUtil.kt")
+        assertTrue(workerUtil.contains("ACTIVITY_PERIODIC_NAME = \"ActivityCollect\""))
+        assertTrue("activity job is a separate six-hour periodic job",
+            workerUtil.contains("PeriodicWorkRequestBuilder<ActivityCollectWorker>(6, TimeUnit.HOURS"))
+        assertTrue("reboot/upgrade reconciliation keeps one activity job",
+            workerUtil.contains("enqueueUniquePeriodicWork(ACTIVITY_PERIODIC_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)"))
+        assertTrue(workerUtil.contains("setRequiresBatteryNotLow(true)"))
+        assertTrue(workerUtil.contains("BackoffPolicy.EXPONENTIAL"))
+        assertTrue("activity scheduling never goes through the health mutex",
+            workerUtil.contains("fun scheduleActivityCollection(") && workerUtil.contains("fun enqueueActivityNow("))
+
+        val ui = repoFile("app/src/main/java/com/example/watchdogbridge/MainActivity.kt")
+        assertTrue(ui.contains("Android Activity History"))
+        assertTrue(ui.contains("Settings.ACTION_USAGE_ACCESS_SETTINGS"))
+        assertTrue(ui.contains("isActivityCollectionEnabled()"))
+        assertTrue(ui.contains("normalizeApp("))
+        assertTrue("UI offers an explicit stalled-batch recovery action", ui.contains("Retry Stalled Batches") && ui.contains("ActivityRecovery.retryStalled("))
+        val recovery = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityRecovery.kt")
+        assertTrue("owner retry resets stalled rows and enqueues an immediate one-time run",
+            recovery.contains("dao.resetStalled()") && recovery.contains("WorkerUtil.enqueueActivityNow(context)"))
+
+        val manifest = repoFile("app/src/main/AndroidManifest.xml")
+        assertTrue("Android requires PACKAGE_USAGE_STATS for the app to be listed under Usage access and for AppOps GET_USAGE_STATS to return MODE_ALLOWED",
+            manifest.contains("android.permission.PACKAGE_USAGE_STATS"))
+        assertTrue("PACKAGE_USAGE_STATS is a protected permission and must carry the lint ignore",
+            manifest.contains("tools:ignore=\"ProtectedPermissions\""))
+        assertFalse("no AccessibilityService may be declared",
+            manifest.contains("AccessibilityService") || manifest.contains("BIND_ACCESSIBILITY_SERVICE") ||
+                manifest.contains("accessibilityservice"))
+        assertFalse("no notification-listener or content permissions may be declared",
+            manifest.contains("BIND_NOTIFICATION_LISTENER_SERVICE") || manifest.contains("READ_SMS") ||
+                manifest.contains("READ_CONTACTS") || manifest.contains("READ_CALL_LOG") ||
+                manifest.contains("RECORD_AUDIO"))
+
+        val readme = repoFile("docs/ACTIVITY_COLLECTION.md")
+        assertTrue(readme.contains("device.activity/1"))
+        assertTrue(readme.contains("48"))
+        assertTrue(readme.contains("expired"))
+        assertTrue(readme.contains("Accessibility"))
     }
 
     @Test

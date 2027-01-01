@@ -169,13 +169,22 @@ Room migrations are additive with no destructive fallback: 1 → 2 adds
 `hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`, `hc2_pending_ack`
 keeping existing `daily_sync_state` acknowledgements, 2 → 3 adds the
 transient bounded read spool `hc2_read_spool` keeping every existing hc/2 row,
-and 3 → 4 adds the opt-in export queue `hc2_export_queue` and the retained
+3 → 4 adds the opt-in export queue `hc2_export_queue` and the retained
 written-record index `hc2_exported_record` keeping every existing hc/2, spool
-and export row.
+and export row, and 4 → 5 adds the opt-in Android activity spool
+`activity_spool` (including its `nextAttemptAt` stalled-batch cooldown
+column), per-window state `activity_window`, exclusion list
+`activity_excluded_package`, terminal-suppression fence
+`activity_suppressed_window` and cursor/first-run state `activity_state`
+keeping every existing hc/2, spool, export and legacy row. The activity
+credential (`api_key_activity`) is stored separately from `api_key_v2`, and
+the activity collection switch (`activity_enabled`, off by default) is
+separate from the health settings.
 Never uninstall or clear app data to resolve a signature or upgrade problem.
 *Evidence:* `Hc2MigrationTest.upgradesRoomWithoutDestructiveFallbackAndKeepsLegacyAckHistory`,
 `Hc2MigrationTest.upgradesV2ToV3AdditivelyKeepingHc2Rows`,
 `Hc2MigrationTest.upgradesV3ToV4AdditivelyKeepingHc2ExportAndLegacyRows`,
+`ActivityMigrationTest.upgradesV4ToV5AdditivelyKeepingEveryExistingRow`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
 `PreferencesContractTest.newInstallationGetsStableDeviceIdEpochAndBoundedLookback`,
 `PreferencesContractTest.lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite`,
@@ -330,6 +339,103 @@ the hc/2 delete upload path.
 `ExportWorkerTest.roomBackedExportResumesAfterCrashRateLimitAndTransientRetryThenWrites`,
 `Hc2MigrationTest.upgradesV3ToV4AdditivelyKeepingHc2ExportAndLegacyRows`,
 `ContractInvariantsTest.exportOutboundIsOptInHeaderBoundAndEchoSafe`.
+
+## 8. Android activity collection
+
+**C14. Android activity collection is opt-in, privacy-filtered and independent of health sync.**
+Activity history collection is off by default (owner consent) and while off
+makes no UsageEvents/UsageStats read, no network call and no spool write;
+turning the switch off stops collection and uploads while preserving
+already-spooled durable batches. It additionally requires Android **Usage
+Access** and a dedicated device-activity producer credential stored separately
+from the hc/2 key; the app declares no AccessibilityService and requests no
+Accessibility access, and reads no content, title, text, URL, notification or
+note field — only UsageEvents type/timestamp/package/class (nine mapped phone
+event types, all others ignored) and completed `queryUsageStats` aggregates.
+Invalid app/component values are dropped/omitted against the server regexes,
+and an on-device exclusion list filters packages before counting, spooling or
+storage. Wire models and serialized JSON match `device.activity/1` (canonical
+deterministic JSON, UTC RFC3339 `...Z`, deterministic `twin` for identical
+events, no client `key`, ≤2000 events/≤128 coverage/≤2000 totals/≤1 MiB
+body/≤2048-byte event/≤1024-byte total, completed-period totals only). The
+manifest declares `android.permission.PACKAGE_USAGE_STATS` (lint-ignored
+protected permission) so the owner can grant Usage Access; it declares no
+AccessibilityService and no notification-listener or content permissions.
+Windows are fixed UTC-aligned six-hour intervals with a 48-hour overlap and a
+bounded first-run lookback (at most 31 days); aggregate totals are requested
+for completed buckets including the extended retention lookbacks (weekly
+~4 weeks, monthly ~6 months, previous calendar year), bounded per period and
+never in progress. Locked, denied and expired periods are never reported as
+`complete`/0: permission missing is `denied` (count 0), locked/unreadable or a
+totals-read failure is `unavailable` (count 0; the production source returns
+null for a provider aggregate failure — exception, null result or
+out-of-range aggregate — distinct from a genuinely empty result), zero events
+with non-zero aggregate usage in any overlapping completed total bucket (daily, weekly,
+monthly or yearly) is `expired` (count 0), a truncated read is `partial`, and
+`complete`/0 requires a successful read with no usage. `denied`,
+`unavailable` and `partial` windows never advance the cursor; `complete` and
+`expired` windows (a successful read whose events Android already pruned) are
+cursor-eligible once every batch the run spooled is acknowledged with HTTP 200
+`stored`/`replay`. Every batch body is persisted in Room before the first send
+and replayed verbatim with the same `batch_id`. HTTP 200 `batch_status:
+suppressed` is terminal: the batch is dropped, its coverage windows are
+recorded in a durable fence so they are never re-read or resent under a new
+batch id, and the cursor does not advance for that run. `409 batch_id_conflict`/
+`device_identity_conflict` and `400`/`413`/`422` drop that batch without
+advancing the cursor; `503 device_activity_disabled`, `429`, `5xx`, `404`/`405`
+(route not proxied yet), `409 storage_conflict` and network errors keep the
+spool with bounded retries (5 attempts); an exhausted batch becomes `stalled`,
+which pauses collection while visible in Settings, retries automatically after
+a 24-hour cooldown with its attempts reset, and can be reset to pending
+immediately by the explicit owner UI action (`Retry Stalled Batches`), which
+also enqueues an immediate one-time run, without data loss; `401`/`403` stop
+the run without a retry loop while keeping the
+spool. A separate six-hour periodic worker (`ActivityCollect`, unique name,
+`UPDATE` policy so reboot/upgrade keeps one job, network + battery-not-low
+constraints, exponential backoff) owns collection and upload; it shares no
+mutex, unique work name or code path with `HealthConnectDailyWorker`, and
+health sync, remote sync and export behave identically whether activity
+collection is off, enabled, failing or stalled.
+*Evidence:* `ActivityContractTest.phoneBatchSerializesCanonicallyWithContractShapeAndNoSensitiveKeys`,
+`ActivityContractTest.identicalEventsGetDeterministicTwinsAndOrdering`,
+`ActivityContractTest.appAndComponentAreNormalizedAndInvalidValuesAreDropped`,
+`ActivityContractTest.eventTypeMappingCoversNinePhoneTypesAndIgnoresEverythingElse`,
+`ActivityContractTest.batchBuildingSplitsUnderEventCoverageTotalAndBodyLimits`,
+`ActivityContractTest.totalsOnlyCompletedBucketsWithinServerBounds`,
+`ActivityContractTest.coverageValidationDropsUnreadableNonZeroAndOversizedWindows`,
+`ActivityContractTest.timestampsAndWindowAlignmentAreDeterministicUtc`,
+`ActivityContractTest.responseClassificationCoversContractStatuses`,
+`ActivityContractTest.wireSourceUsesOnlyAllowedPropertyNamesAndNoSensitiveFieldsOrAccessibilityApis`,
+`ActivityContractTest.totalsBucketsCoverAndroidAggregateRetentionWithCompletedBucketsOnly`,
+`ActivityCollectorTest.offByDefaultMakesNoProviderReadNetworkOrDbWrite`,
+`ActivityCollectorTest.permissionDeniedReportsDeniedZeroWindowsAndNeverAdvancesCursor`,
+`ActivityCollectorTest.lockedDeviceReportsUnavailableZeroWindowsAndNeverAdvancesCursor`,
+`ActivityCollectorTest.providerReadFailureIsUnavailableNotCompleteZeroAndBlocksCursorAdvance`,
+`ActivityCollectorTest.totalsReadFailureMarksWindowsUnavailableAndDoesNotAdvanceCursor`,
+`ActivityCollectorTest.zeroEventsWithNonZeroAggregateUsageIsExpiredAndCompleteZeroOnlyWhenUnused`,
+`ActivityCollectorTest.expiredIsDetectedFromWeeklyAndMonthlyTotalsWithoutDailyAggregates`,
+`ActivityCollectorTest.firstRunPreservesEventsAndDailyWeeklyMonthlyYearlyCompletedTotalsSeparately`,
+`ActivityCollectorTest.overlapReReadsFortyEightHoursAndCursorAdvancesOnlyAfterAck`,
+`ActivityCollectorTest.durableSpoolReplayUsesIdenticalBatchIdAndBodyAfterCrash`,
+`ActivityCollectorTest.serviceUnavailableKeepsSpoolAndRetriesSameBatchOnNextRun`,
+`ActivityCollectorTest.boundedRetriesEndStalledAndStalledSpoolPausesCollection`,
+`ActivityCollectorTest.stalledBatchRecoversAfterCooldownAndServerBecomesAvailable`,
+`ActivityCollectorTest.ownerRetryMovesStalledBatchBackToPendingAndReplaysSameBody`,
+`ActivityCollectorTest.authFailureStopsRunWithoutRetryLoopAndKeepsSpool`,
+`ActivityCollectorTest.ackPerEntryStatusesDuplicateConflictRefusedAndReplayAreAcknowledged`,
+`ActivityCollectorTest.suppressedIsTerminalDroppedFencesWindowsNeverResentAndDoesNotAdvanceCursor`,
+`ActivityCollectorTest.batchIdConflictDropsThatBatchWithoutAdvancingCursorThenRecovers`,
+`ActivityCollectorTest.permanentBadBatchDropsWithoutAdvancingCursorAndIsNotResent`,
+`ActivityCollectorTest.excludedPackagesAreFilteredBeforeCountingSpoolingAndStorage`,
+`ActivityCollectorTest.chunkedRunAdvancesCursorOnlyWhenEveryBatchIsAcknowledged`,
+`ActivityWorkerTest.offByDefaultMakesNoProviderReadNetworkOrDbWrite`,
+`ActivityWorkerTest.enabledWithoutDedicatedKeyStopsBeforeProviderOrNetworkAndHealthKeyStaysSeparate`,
+`ActivityWorkerTest.workerRunsCollectorAndStatusLineHasCountsOnlyNeverAppNames`,
+`ActivityWorkerTest.failingActivityWorkerLeavesHealthSyncAndRemoteAckUntouched`,
+`ActivityWorkerTest.retryStalledResetsBatchesAndEnqueuesImmediateOneTimeRun`,
+`ActivityMigrationTest.upgradesV4ToV5AdditivelyKeepingEveryExistingRow`,
+`ScheduleMigrationTest.activityScheduleIsSeparateSixHourUniqueJobAndKeepsOneAcrossRebootUpgrade`,
+`ContractInvariantsTest.activityCollectionIsOptInPrivacyFilteredAndIndependentOfHealthSync`.
 
 ## Not part of this contract
 

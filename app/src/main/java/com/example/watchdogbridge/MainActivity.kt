@@ -1,9 +1,11 @@
 package com.example.watchdogbridge
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +25,11 @@ import androidx.work.WorkManager
 import com.example.watchdogbridge.data.HealthConnectRepository
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.SyncStatus
+import com.example.watchdogbridge.data.activity.ActivityContract
+import com.example.watchdogbridge.data.activity.ActivityPermissions
+import com.example.watchdogbridge.data.activity.ActivityRecovery
+import com.example.watchdogbridge.data.local.ActivityExcludedPackage
+import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.ui.theme.WatchdogBridgeTheme
 import com.example.watchdogbridge.update.UpdateInfo
 import com.example.watchdogbridge.update.UpdateManager
@@ -37,6 +44,8 @@ class MainActivity : ComponentActivity() {
     private val prefs by lazy { PreferencesRepository(applicationContext) }
     private var status by mutableStateOf("Historical sync runs every 6 hours")
     private var exportStatus by mutableStateOf("")
+    private var activityStatus by mutableStateOf("")
+    private var activityUsageAccess by mutableStateOf("")
     private var installedVersion by mutableStateOf("")
     private var availableUpdate by mutableStateOf<UpdateInfo?>(null)
     private var updateStatus by mutableStateOf("")
@@ -50,6 +59,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         status = SyncStatus.initialStatus(prefs.isHc2Configured())
         exportStatus = prefs.exportStatusLine()
+        activityStatus = prefs.activityStatusLine()
+        activityUsageAccess = ActivityPermissions.usageAccessLabel(applicationContext)
         installedVersion = UpdateManager.installedVersionLabel(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -65,6 +76,17 @@ class MainActivity : ComponentActivity() {
             var key by remember { mutableStateOf(prefs.getApiKey()) }
             var v2key by remember { mutableStateOf(prefs.getV2ApiKey()) }
             var exportEnabled by remember { mutableStateOf(prefs.isExportEnabled()) }
+            var activityEnabled by remember { mutableStateOf(prefs.isActivityCollectionEnabled()) }
+            var activityKey by remember { mutableStateOf(prefs.getActivityApiKey()) }
+            var excludedPackages by remember { mutableStateOf(listOf<String>()) }
+            var exclusionInput by remember { mutableStateOf("") }
+            LaunchedEffect(Unit) {
+                excludedPackages = withContext(Dispatchers.IO) {
+                    runCatching {
+                        AppDatabase.getDatabase(applicationContext).activityDao().exclusions().map { it.packageName }
+                    }.getOrDefault(emptyList())
+                }
+            }
             var start by remember { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
             var end by remember { mutableStateOf(LocalDate.now().toString()) }
             WatchdogBridgeTheme {
@@ -116,6 +138,138 @@ class MainActivity : ComponentActivity() {
                             } catch (_: Exception) { status = "Enter a valid date range ending today or earlier" }
                         }) { Text("Sync Date Range") }
                         HorizontalDivider()
+                        Text("Android Activity History", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Off by default (owner consent). Collects only package/component names, event type, timestamps and Android app totals — never titles, text, URLs, notifications or content. No Accessibility access is used.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(
+                                checked = activityEnabled,
+                                onCheckedChange = { checked ->
+                                    activityEnabled = checked
+                                    prefs.setActivityCollectionEnabled(checked)
+                                    activityStatus = prefs.activityStatusLine()
+                                    status = if (checked) {
+                                        "Android activity history enabled (requires Usage Access)"
+                                    } else {
+                                        "Android activity history disabled"
+                                    }
+                                    WorkerUtil.scheduleActivityCollection(applicationContext)
+                                },
+                            )
+                            Text("Collect Android activity history (opt-in)")
+                        }
+                        Text(activityUsageAccess, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = {
+                            runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
+                        }) { Text("Usage Access Settings") }
+                        OutlinedTextField(
+                            value = activityKey,
+                            onValueChange = { activityKey = it },
+                            label = { Text("Device activity ingestion key (separate credential)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = exclusionInput,
+                                onValueChange = { exclusionInput = it },
+                                label = { Text("Exclude package (e.g. com.example.app)") },
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(onClick = {
+                                val packageName = ActivityContract.normalizeApp(exclusionInput)
+                                if (packageName == null) {
+                                    activityStatus = "Invalid package name"
+                                } else {
+                                    lifecycleScope.launch {
+                                        val saved = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                AppDatabase.getDatabase(applicationContext).activityDao()
+                                                    .putExclusion(ActivityExcludedPackage(packageName, System.currentTimeMillis()))
+                                            }
+                                        }
+                                        if (saved.isSuccess) {
+                                            exclusionInput = ""
+                                            excludedPackages = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    AppDatabase.getDatabase(applicationContext).activityDao()
+                                                        .exclusions().map { it.packageName }
+                                                }.getOrDefault(emptyList())
+                                            }
+                                            activityStatus = "Excluded $packageName"
+                                        } else {
+                                            activityStatus = "Could not save exclusion"
+                                        }
+                                    }
+                                }
+                            }) { Text("Add") }
+                        }
+                        excludedPackages.forEach { packageName ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(packageName, style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = {
+                                    lifecycleScope.launch {
+                                        excludedPackages = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                val dao = AppDatabase.getDatabase(applicationContext).activityDao()
+                                                dao.deleteExclusion(packageName)
+                                                dao.exclusions().map { it.packageName }
+                                            }.getOrDefault(emptyList())
+                                        }
+                                    }
+                                }) { Text("Remove") }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                prefs.setActivityApiKey(activityKey)
+                                WorkerUtil.scheduleActivityCollection(applicationContext)
+                                activityStatus = prefs.activityStatusLine()
+                                status = if (prefs.getActivityApiKey().isBlank()) {
+                                    "Enter the device activity ingestion key"
+                                } else {
+                                    "Activity settings saved"
+                                }
+                            }) { Text("Save Activity Settings") }
+                            Button(onClick = {
+                                prefs.setActivityApiKey(activityKey)
+                                if (!prefs.isActivityCollectionEnabled()) {
+                                    activityStatus = "Turn on Android activity history first"
+                                } else if (prefs.getActivityApiKey().isBlank()) {
+                                    activityStatus = "Enter the device activity ingestion key first"
+                                } else {
+                                    lifecycleScope.launch {
+                                        WorkerUtil.enqueueActivityNow(applicationContext)
+                                        activityStatus = "Activity collection queued"
+                                    }
+                                }
+                            }) { Text("Collect now") }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                lifecycleScope.launch {
+                                    val reset = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            ActivityRecovery.retryStalled(
+                                                applicationContext,
+                                                AppDatabase.getDatabase(applicationContext),
+                                            )
+                                        }
+                                    }
+                                    reset.onSuccess { ok ->
+                                        if (ok) {
+                                            activityStatus = "Stalled batches queued for immediate retry"
+                                            WorkerUtil.scheduleActivityCollection(applicationContext)
+                                        } else {
+                                            activityStatus = "Could not reset stalled batches"
+                                        }
+                                    }.onFailure { activityStatus = "Could not reset stalled batches" }
+                                }
+                            }) { Text("Retry Stalled Batches") }
+                        }
+                        if (activityStatus.isNotBlank()) Text(activityStatus, style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider()
                         Text("App Updates", style = MaterialTheme.typography.titleMedium)
                         Text("Installed: $installedVersion")
                         availableUpdate?.let { info ->
@@ -131,6 +285,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Usage Access can change while the owner is in system settings; refresh the label/status.
+        activityUsageAccess = ActivityPermissions.usageAccessLabel(applicationContext)
+        activityStatus = prefs.activityStatusLine()
     }
 
     private fun checkForUpdates(manual: Boolean) {
