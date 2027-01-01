@@ -44,12 +44,18 @@ object OwnNutritionFilter {
     }
 
     /**
-     * Server requires `contextkernel:<parseable uuid>`. Records that cannot be expressed
-     * in the contract are never invented into a valid id; callers flag the day incomplete.
+     * Server requires `contextkernel:<canonical uuid>` (Python `uuid.UUID` rejects the
+     * lenient Java `UUID.fromString` forms like `1-1-1-1-1`, which would make the whole
+     * report 422). Records that cannot be expressed in the contract are never invented
+     * into a valid id; callers flag the day incomplete.
      */
+    private val CANONICAL_UUID =
+        Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
     fun reportableClientRecordId(clientRecordId: String?): String? {
         if (clientRecordId == null || !clientRecordId.startsWith(EXPORT_CLIENT_PREFIX)) return null
         val suffix = clientRecordId.removePrefix(EXPORT_CLIENT_PREFIX)
+        if (!CANONICAL_UUID.matches(suffix)) return null
         return try {
             UUID.fromString(suffix)
             clientRecordId

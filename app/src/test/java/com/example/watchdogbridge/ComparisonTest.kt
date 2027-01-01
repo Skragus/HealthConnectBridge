@@ -182,6 +182,9 @@ class ComparisonTest {
         assertNotNull(OwnNutritionFilter.reportableClientRecordId(clientId(1)))
         assertNull(OwnNutritionFilter.reportableClientRecordId("client-other"))
         assertNull(OwnNutritionFilter.reportableClientRecordId("contextkernel:not-a-uuid"))
+        // Java's lenient UUID.fromString accepts these, Python's uuid.UUID (server) rejects them.
+        assertNull(OwnNutritionFilter.reportableClientRecordId("contextkernel:1-1-1-1-1"))
+        assertNull(OwnNutritionFilter.reportableClientRecordId("contextkernel:12345678901234567890123456789012"))
 
         // Provider own-filter excludes foreign client ids and foreign package origins
         // (package-origin own rule is guarded by OwnNutritionFilter above).
@@ -455,6 +458,13 @@ class ComparisonTest {
                     OwnNutritionRecord(
                         clientRecordId = "contextkernel:not-a-uuid",
                         hcRecordId = "hc-bad-id",
+                        version = 1,
+                        caloriesKcal = 100.0,
+                        startTime = goodStart,
+                    ),
+                    OwnNutritionRecord(
+                        clientRecordId = "contextkernel:1-1-1-1-1",
+                        hcRecordId = "hc-lenient-uuid",
                         version = 1,
                         caloriesKcal = 100.0,
                         startTime = goodStart,
