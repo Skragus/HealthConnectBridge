@@ -16,6 +16,40 @@ object Hc2Json {
     /** Maximum Kernel receipt ids carried by an ack or persisted resume progress. */
     const val MAX_RECEIPTS = 256
 
+    /**
+     * Maximum completed windows carried by an ack or persisted resume progress.
+     * Kernel accepts up to 256; 200 keeps the canonical ack body inside the
+     * 16384-byte result limit alongside receipts and units.
+     */
+    const val MAX_WINDOWS = 200
+
+    /** Maximum per-unit entries in one ack outcome. */
+    const val MAX_ACK_UNITS = 64
+
+    /** Kernel result body limit is 16384 bytes; leave headroom for the envelope. */
+    const val MAX_ACK_BODY_BYTES = 16000
+
+    /** Bound for the persisted resume-progress JSON (shared preferences, no record contents). */
+    const val MAX_PROGRESS_BYTES = 32768
+
+    /** Kernel blocking_reason limit (non-empty, stripped, at most 200 chars). */
+    const val MAX_BLOCKING_REASON = 200
+
+    /** Bounded last-active label carried in blocking_reason (e.g. `Type@start..end`). */
+    const val MAX_CHECKPOINT_LABEL = 120
+
+    /** Maximum in-progress window checkpoints persisted in resume progress. */
+    const val MAX_CHECKPOINTS = 16
+
+    /** Kernel requested-types limit; bounds completed types per checkpoint. */
+    const val MAX_CHECKPOINT_TYPES = 64
+
+    /** Kernel unit type limit; bounds any persisted type name. */
+    const val MAX_TYPE_LENGTH = 80
+
+    /** Kernel window count limit (0 <= count < 10^9). */
+    const val MAX_WINDOW_COUNT = 999_999_999
+
     val gson: Gson = GsonBuilder()
         .registerTypeAdapter(Instant::class.java, object : JsonSerializer<Instant> {
             override fun serialize(
@@ -170,7 +204,7 @@ object Hc2Json {
         report: SyncReport,
         unchanged: Boolean,
         blockingReason: String?,
-        maxUnits: Int = 64,
+        maxUnits: Int = MAX_ACK_UNITS,
         readStartDate: String? = null,
         readEndDate: String? = null,
         windows: List<AckWindow>? = null,

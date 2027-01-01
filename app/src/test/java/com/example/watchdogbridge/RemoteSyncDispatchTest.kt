@@ -22,6 +22,7 @@ import com.example.watchdogbridge.data.hc2.SendResult
 import com.example.watchdogbridge.data.hc2.SyncReport
 import com.example.watchdogbridge.data.hc2.TypeRead
 import com.example.watchdogbridge.data.hc2.UnitSummary
+import com.example.watchdogbridge.data.hc2.WindowCheckpoint
 import com.example.watchdogbridge.data.hc2.planDayWindows
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.network.RemoteAck
@@ -29,6 +30,7 @@ import com.example.watchdogbridge.network.RemoteSyncRequest
 import com.example.watchdogbridge.worker.HealthConnectDailyWorker
 import com.example.watchdogbridge.worker.WorkerUtil
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -43,6 +45,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZoneOffset
 
 /**
@@ -71,10 +74,13 @@ class RemoteSyncDispatchTest {
         private val readResults: Map<String, TypeRead> = emptyMap(),
         private val failType: String? = null,
         private val failure: Throwable? = null,
+        private val cancelOnRead: Int? = null,
+        private val cancelType: String? = null,
     ) : Hc2Backend {
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         val reads = mutableListOf<Pair<Instant, Instant>>()
+        private var cancelled = false
         override suspend fun grantedPermissions(): Set<String> = granted
         override suspend fun readRecordsBounded(
             type: String,
@@ -83,6 +89,10 @@ class RemoteSyncDispatchTest {
             onPage: suspend (List<JsonElement>) -> Unit,
         ): TypeRead {
             reads.add(start to end)
+            if (!cancelled && type == cancelType && cancelOnRead != null && reads.size > cancelOnRead) {
+                cancelled = true
+                throw CancellationException("worker cancelled")
+            }
             if (type == failType && failure != null) throw failure
             return readResults[type] ?: TypeRead.Complete(emptyList())
         }
@@ -552,7 +562,12 @@ class RemoteSyncDispatchTest {
             assertEquals("tok-type", body.get("claim_token").asString)
             assertEquals("partial", body.get("status").asString)
             val outcome = body.getAsJsonObject("outcome")
-            assertEquals("failed_types=NutritionRecord:1", outcome.get("blocking_reason").asString)
+            val blockingReason = outcome.get("blocking_reason").asString
+            assertTrue(
+                "blocking_reason must keep the failed_types shape and name the last active window/type",
+                blockingReason.startsWith("failed_types=NutritionRecord:1;last=NutritionRecord@"),
+            )
+            assertTrue("blocking_reason must stay within the Kernel 200-char limit", blockingReason.length <= 200)
             val units = outcome.getAsJsonArray("units").map { it.asJsonObject }
             assertTrue(units.any { it.get("type").asString == "SleepSessionRecord" && it.get("state").asString == "complete" })
             assertTrue(units.any { it.get("type").asString == "NutritionRecord" && it.get("state").asString == "failed" })
@@ -663,6 +678,273 @@ class RemoteSyncDispatchTest {
             assertTrue("accepted terminal ack leaves no pending ack", database.hc2Dao().allAcks().isEmpty())
         } finally {
             resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun workerCancellationWithProgressPersistsPartialAckNamingLastActiveAndWindows() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        val database = AppDatabase.testInstance(context)
+        val progressStore = MemoryProgressStore()
+        val ackBodies = mutableListOf<String>()
+        val backend = FakeBackend(
+            granted = setOf(
+                "android.permission.health.READ_SLEEP",
+                "android.permission.health.READ_HEART_RATE",
+            ),
+            cancelOnRead = 3,
+            cancelType = "HeartRateRecord",
+        )
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = backend,
+                transportOverride = FakeTransport(),
+                ackSender = { _, body -> ackBodies.add(body); RemoteAck.Accepted },
+            )
+        }
+        try {
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val start = todayUtc.minusDays(40)
+            val end = todayUtc.minusDays(1)
+            val request = RemoteSyncRequest(
+                id = "worker-cancel-progress",
+                claimToken = "tok-cancel-progress",
+                lookback = "requested",
+                startDate = start.toString(),
+                endDate = end.toString(),
+                types = listOf("SleepSessionRecord", "HeartRateRecord"),
+            )
+            val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(request))
+                .build()
+            var thrown: Throwable? = null
+            try {
+                worker.doWork()
+            } catch (error: Throwable) {
+                thrown = error
+            }
+            assertTrue(thrown is CancellationException)
+            assertTrue("cancellation does not flush over the network mid-cancel", ackBodies.isEmpty())
+            val ack = database.hc2Dao().allAcks().single()
+            val body = JsonParser.parseString(ack.bodyJson).asJsonObject
+            assertEquals("tok-cancel-progress", body.get("claim_token").asString)
+            assertEquals("partial", body.get("status").asString)
+            val outcome = body.getAsJsonObject("outcome")
+            assertEquals(
+                "worker_cancelled;last=HeartRateRecord@${start.plusDays(31)}..$end",
+                outcome.get("blocking_reason").asString,
+            )
+            val windows = outcome.getAsJsonArray("windows")
+            assertEquals("the completed first window is reported in the cancel ack", 1, windows.size())
+            assertEquals(start.toString(), windows[0].asJsonObject.get("start_date").asString)
+            assertEquals(start.plusDays(30).toString(), windows[0].asJsonObject.get("end_date").asString)
+            assertEquals(start.toString(), outcome.get("read_start_date").asString)
+            assertEquals(start.plusDays(30).toString(), outcome.get("read_end_date").asString)
+            assertTrue("the completed types' receipts are reported", outcome.getAsJsonArray("receipts").size() >= 1)
+            assertTrue("ack body stays within the Kernel result limit", ack.bodyJson.length <= Hc2Json.MAX_ACK_BODY_BYTES)
+            val persisted = RemoteProgress.parse(progressStore.raw)
+            assertEquals(1, persisted.windows.size)
+            val checkpoint = persisted.checkpointFor(start.plusDays(31).toString(), end.toString())
+            assertNotNull("the unfinished window keeps a checkpoint", checkpoint)
+            assertEquals("HeartRateRecord", checkpoint!!.lastType)
+            assertEquals(listOf("SleepSessionRecord"), checkpoint.completedTypes)
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun resumedWorkerContinuesFromCheckpointAfterCancellation() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        val database = AppDatabase.testInstance(context)
+        val progressStore = MemoryProgressStore()
+        val ackBodies = mutableListOf<String>()
+        var ackCalls = 0
+        val backend = FakeBackend(
+            granted = setOf(
+                "android.permission.health.READ_SLEEP",
+                "android.permission.health.READ_HEART_RATE",
+            ),
+            cancelOnRead = 3,
+            cancelType = "HeartRateRecord",
+        )
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = backend,
+                transportOverride = FakeTransport(),
+                ackSender = { _, body ->
+                    ackBodies.add(body)
+                    // The stale cancel ack for the old claim token is refused; the new one is accepted.
+                    if (ackCalls++ == 0) RemoteAck.Conflict("claim_conflict") else RemoteAck.Accepted
+                },
+            )
+        }
+        try {
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val start = todayUtc.minusDays(40)
+            val end = todayUtc.minusDays(1)
+            val request = RemoteSyncRequest(
+                id = "worker-resume-checkpoint",
+                claimToken = "tok-first",
+                lookback = "requested",
+                startDate = start.toString(),
+                endDate = end.toString(),
+                types = listOf("SleepSessionRecord", "HeartRateRecord"),
+            )
+            val firstWorker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(request))
+                .build()
+            var thrown: Throwable? = null
+            try {
+                firstWorker.doWork()
+            } catch (error: Throwable) {
+                thrown = error
+            }
+            assertTrue(thrown is CancellationException)
+            assertEquals(4, backend.reads.size)
+            assertEquals("one durable cancel ack is pending", 1, database.hc2Dao().allAcks().size)
+
+            // The lease expired and the request was re-claimed with a new token; the
+            // stale cancel ack is refused (409 claim_conflict) and progress survives.
+            val resumedRequest = request.copy(claimToken = "tok-resumed", claimAttempt = 2, resumed = true)
+            val resumedWorker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(resumedRequest))
+                .build()
+            val result = resumedWorker.doWork()
+            assertTrue(result is ListenableWorker.Result.Success)
+            assertEquals("only the unfinished type of window 2 is re-read", 5, backend.reads.size)
+            val zone = ZoneId.systemDefault()
+            assertEquals(
+                start.plusDays(31).atStartOfDay(zone).toInstant(),
+                backend.reads.last().first,
+            )
+            assertEquals(end.plusDays(1).atStartOfDay(zone).toInstant(), backend.reads.last().second)
+            assertEquals(2, ackBodies.size)
+            val stale = JsonParser.parseString(ackBodies[0]).asJsonObject
+            assertEquals("tok-first", stale.get("claim_token").asString)
+            val body = JsonParser.parseString(ackBodies[1]).asJsonObject
+            assertEquals("tok-resumed", body.get("claim_token").asString)
+            assertEquals("succeeded", body.get("status").asString)
+            val outcome = body.getAsJsonObject("outcome")
+            assertEquals(start.toString(), outcome.get("read_start_date").asString)
+            assertEquals(end.toString(), outcome.get("read_end_date").asString)
+            assertEquals(2, outcome.getAsJsonArray("windows").size())
+            assertNull("accepted ack clears resume progress", progressStore.raw)
+            assertTrue(database.hc2Dao().allAcks().isEmpty())
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun perTypeCheckpointKeepsRawRecordAndIngestContractsUnchanged() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val database = AppDatabase.testInstance(context)
+        try {
+            val record = JsonParser.parseString(
+                """{"metadata":{"id":"rec-1","clientRecordVersion":1,"dataOrigin":{"packageName":"test.writer"}},"startTime":"2026-12-01T01:00:00Z","endTime":"2026-12-01T02:00:00Z"}"""
+            )
+            val start = LocalDate.parse("2026-12-01")
+            val end = LocalDate.parse("2026-12-02")
+            val types = listOf("SleepSessionRecord", "NutritionRecord")
+            val granted = setOf(
+                "android.permission.health.READ_SLEEP",
+                "android.permission.health.READ_NUTRITION",
+            )
+            val readResults = mapOf(
+                "SleepSessionRecord" to TypeRead.Complete(listOf(record)),
+                "NutritionRecord" to TypeRead.Complete(listOf(record)),
+            )
+            suspend fun sent(dated: Boolean): List<JsonObject> {
+                val store = MemoryProgressStore()
+                val transport = FakeTransport()
+                val runner = Hc2SyncRunner(
+                    context, prefs, database, store,
+                    backendOverride = FakeBackend(granted = granted, readResults = readResults),
+                    transportOverride = transport,
+                    ackSender = { _, _ -> RemoteAck.Accepted },
+                )
+                runner.run(
+                    start, end, ZoneOffset.UTC, types, fullRead = true,
+                    remoteRequestId = if (dated) "req-contract" else null,
+                    resumed = false, datedRemote = dated,
+                )
+                return transport.sent.map { JsonParser.parseString(it).asJsonObject }
+            }
+            fun contract(bodies: List<JsonObject>): List<List<String>> = bodies.map { body ->
+                listOf(
+                    body.get("contract").asString,
+                    body.get("type").asString,
+                    body.get("state").asString,
+                    body.get("start").asString,
+                    body.get("end").asString,
+                    body.get("device").asString,
+                    body.get("epoch").asString,
+                    body.getAsJsonArray("records").toString(),
+                )
+            }
+            val legacy = sent(dated = false)
+            val dated = sent(dated = true)
+            assertEquals("both paths send the same number of units", legacy.size, dated.size)
+            assertEquals("raw hc/2 record units must be identical on both paths", contract(legacy), contract(dated))
+            assertTrue(dated.all { it.get("contract").asString == "hc/2" })
+            assertTrue(dated.all { it.getAsJsonArray("records").size() == 1 })
+            assertTrue(dated.all { it.getAsJsonArray("records")[0].asJsonObject.getAsJsonObject("metadata").get("id").asString == "rec-1" })
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun fullReadDatedRequestThroughRunnerPlansSevenDayWindows() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val database = AppDatabase.testInstance(context)
+        try {
+            val progressStore = MemoryProgressStore()
+            val backend = FakeBackend(granted = setOf("android.permission.health.READ_SLEEP"))
+            val transport = FakeTransport()
+            val runner = Hc2SyncRunner(
+                context, prefs, database, progressStore,
+                backendOverride = backend, transportOverride = transport,
+                ackSender = { _, _ -> RemoteAck.Accepted },
+            )
+            val start = LocalDate.parse("2026-11-07")
+            val end = LocalDate.parse("2026-12-19")
+            val run = runner.run(
+                start, end, ZoneOffset.UTC, listOf("SleepSessionRecord"),
+                fullRead = true, remoteRequestId = "req-full-windows", resumed = false, datedRemote = true,
+            )
+            assertNotNull(run.range)
+            assertTrue(run.range!!.complete)
+            assertEquals("a 43-day full read plans 7-day windows", 7, run.range!!.windows.size)
+            assertEquals(7, backend.reads.size)
+            assertTrue(
+                "every full-read window stays within the smaller window size",
+                backend.reads.all { (from, to) -> java.time.temporal.ChronoUnit.DAYS.between(from, to) <= 7 },
+            )
+            assertEquals("2026-11-07", run.range!!.readStartDate)
+            assertEquals("2026-12-19", run.range!!.readEndDate)
+            assertTrue("progress is saved after each window", progressStore.saves.size >= 7)
+        } finally {
             database.close()
         }
     }
