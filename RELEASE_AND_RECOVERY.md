@@ -77,9 +77,9 @@ Never use `adb install` on a package with a different signature; never run
 ## Recovery / rollback
 
 - **App data:** an in-place `adb install -r` preserves `watchdog_bridge_prefs`
-  (`device_id`, `api_key`, `lookback_days`), the Room database
-  (`watchdog_bridge_db`) and files. Keep the pre-upgrade data copy if a device
-  is debuggable (the historical debug-signed install allowed
+  (`device_id`, preserved legacy-unused `api_key`, `lookback_days`, hc/2 keys),
+  the Room database (`watchdog_bridge_db`) and files. Keep the pre-upgrade data
+  copy if a device is debuggable (the historical debug-signed install allowed
   `run-as` backup).
 - **Broken release:** publish a higher `versionCode` with the fix (the app
   only installs newer versions). Do not attempt a downgrade install; Android
@@ -90,18 +90,20 @@ Never use `adb install` on a package with a different signature; never run
   is reachable and has `update.json` + `healthconnectbridge.apk`; check the app
   log tag `UpdateCheck`; verify the manifest `packageName` is
   `com.example.watchdogbridge`.
-- **ContextKernel ingestion:** the app posts to
-  `https://kernel.skragus.me/v1/ingest/daily` with its stored `X-API-Key`.
-  Verify CK health at `https://kernel.skragus.me/health`, check
-  `contextkernel-api`/`contextkernel-ingest` logs, and confirm `hc_staging`
-  + `health_connect_daily` receive rows with the existing `device_id`.
+- **ContextKernel ingestion:** the bridge uploads only hc/2
+  (`POST https://kernel.skragus.me/v2/ingest/health-connect`) with the stored
+  hc/2 credential; the legacy `/v1/ingest/daily` upload path was retired. Verify
+  CK health at `https://kernel.skragus.me/health`, check
+  `contextkernel-api`/`contextkernel-ingest` logs, and confirm the hc/2 staging
+  tables receive rows with the existing `device_id` and epoch.
 - **hc/2 sync credential (4.0.0+):** stored only in app preferences under
   `api_key_v2` (masked Settings field, never logged or committed). Issue it in
   ContextKernel `INGEST_SOURCE_CREDENTIALS` with the same producer id
   (`watchdogbridge`), the phone's `device_ids`, `epoch` = `store-<device_id>`,
   `types` and domains `sleep`, `steps`, `weight`, `nutrition`,
-  `health_connect_raw`; keep the existing v1 key entry. Blank restores the
-  legacy path.
+  `health_connect_raw`. A blank credential stops sync with a missing-hc/2-key
+  report; the legacy `api_key` preference is preserved for upgrade compatibility
+  but unused.
 - **Keystore restore:** copy the 1Password document back to `~/.config/healthconnectbridge/signing/healthconnectbridge-release.keystore`
   (chmod 600), confirm the SHA-256 certificate fingerprint, and keep the same
   GitHub secrets (`ANDROID_KEYSTORE_BASE64` is base64 of that file).

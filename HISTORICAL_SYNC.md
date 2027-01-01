@@ -8,7 +8,11 @@ One periodic `HealthConnectDailyWorker` runs under the existing unique name `Hea
 
 `BridgeApplication` reconciles schedules on process start, `MY_PACKAGE_REPLACED` reconciles on upgrade, and legacy MacroDroid restart actions reconcile the same schedule. Cancellation explicitly waits for persisted `HealthConnectIntradaySync`, `intraday_sync`, and `manual_intraday_sync` requests to be canceled. The old intraday class is a migration tombstone only; it performs no Health Connect read, upload, notification or hash write. No new intraday work is scheduled. Old external MacroDroid actions are accepted for migration but cannot recreate an hourly schedule.
 
-All uploads use `/v1/ingest/daily`. The server's temporary `/intraday` alias is only for the **old installed APK** and may be retired after migration and verification of pending old-client requests. Health record timestamps are preserved.
+The legacy `/v1/ingest/daily` upload path was retired in 4.0.6; the bridge now
+uploads only hc/2 (`POST /v2/ingest/health-connect`). Without an hc/2 credential
+the worker reports the missing hc/2 key and stops cleanly with no network call,
+no retry loop and no legacy upload. The old `/intraday` alias and the old
+installed APK are historical only. Health record timestamps are preserved.
 
 ## Read correctness
 
@@ -22,11 +26,11 @@ CI runs `./gradlew --no-daemon testProdDebugUnitTest assembleProdRelease`. The u
 
 For an actual upgrade, use the **same signing certificate as the existing installed APK**. Build/sign with the original Android Studio setup or original keystore; a newly generated debug/release key cannot replace the installed package. Do not uninstall to bypass a signature mismatch, because that changes the persisted device identity and loses local state.
 
-1. Identify the installed package with `adb shell pm list packages` (look for `watchdogbridge` or `healthconnectbridge`), then select its matching artifact or Gradle property. Build/sign this branch using the original signing key. Existing `local.properties` `apiKey`/`baseUrl` values still work and never enter version control. The production base URL has a safe default; alternatively enter the API key into the app's masked settings field after installing.
+1. Identify the installed package with `adb shell pm list packages` (look for `watchdogbridge` or `healthconnectbridge`), then select its matching artifact or Gradle property. Build/sign this branch using the original signing key. Existing `local.properties` `baseUrl` values still work and never enter version control. The production base URL has a safe default. The legacy `apiKey` property is no longer used; enter an hc/2 sync credential in the app's masked settings field after installing.
 2. Install over the existing package (`adb install -r <signed-apk>` or Android's normal upgrade flow).
-3. Open the app once, review Health Connect permissions and API-key settings, and tap **Sync History Now**.
-4. Check Sync Status: one historical periodic worker. Confirm `/daily` traffic and new staging on Railway, with no new `/intraday` requests after old queued attempts have drained.
-5. Disable or rename external MacroDroid hourly triggers when convenient; they only reconcile the six-hour schedule now. Retain the backend alias until the migration is observed.
+3. Open the app once, review Health Connect permissions and the hc/2 sync credential, and tap **Sync History Now**.
+4. Check Sync Status: one historical periodic worker and hc/2 transport. Confirm `/v2/ingest/health-connect` traffic; there is no legacy `/v1/ingest/daily` upload.
+5. Disable or rename external MacroDroid hourly triggers when convenient; they only reconcile the six-hour schedule now. The old `/intraday` alias is historical only.
 
 The current build fixes pre-existing namespace mismatches for generated R/BuildConfig and fully qualifies manifest component names. It keeps AGP 9 with its compatibility Kotlin DSL for the repository's existing Kotlin/KSP versions.
 

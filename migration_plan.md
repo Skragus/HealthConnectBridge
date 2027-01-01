@@ -1,5 +1,8 @@
 # Migration Plan: Samsung Health SDK to Health Connect
 
+Historical planning document; the migration is complete and the Samsung Health stubs and
+AAR were removed in 4.0.6. Current architecture is hc/2-only (`README.md`, `CONTRACT.md`).
+
 This document outlines the steps to migrate the `WatchdogBridge` application from Samsung Health SDK to Android Health Connect.
 
 ## 1. Dependency Management

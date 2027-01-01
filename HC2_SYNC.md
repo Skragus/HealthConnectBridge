@@ -43,10 +43,12 @@ Version 4.0.0 (`versionCode 5`). In-place signed update of `com.example.watchdog
   `POST /v2/bridge/sync-requests/{id}/result`; the ACK is persisted before
   sending and retried until acknowledged. Manual **Sync History Now**, the
   six-hour scheduled sync and pending ACK state are unchanged and independent.
-- **Legacy path preserved.** With no hc/2 credential configured, the app keeps
-  the existing `/v1/ingest/daily` snapshot upload unchanged (existing API key,
-  endpoint, `device_id`, preferences and Room ACK history). An authorization
-  rejection on hc/2 stops the run and is never silently downgraded to legacy.
+- **Legacy upload path retired.** The `/v1/ingest/daily` snapshot upload and
+  its client code are removed. With no hc/2 credential configured the worker
+  logs and reports that the hc/2 key is missing, returns a non-retry outcome and
+  makes no network call; stored `device_id`, `api_key`, `lookback_days`, hc/2
+  preferences and Room history are preserved. An authorization rejection on
+  hc/2 stops the run and is never silently downgraded.
 - **Room migration 1 → 2** is additive (`hc2_pending_unit`,
   `hc2_window_state`, `hc2_change_token`, `hc2_pending_ack`); no destructive
   fallback, existing `daily_sync_state` rows survive.
@@ -72,8 +74,8 @@ promises an instantaneous wake and no inbound listener exists.
 
 Forward fix only: publish a higher `versionCode` signed with the same
 certificate. Never uninstall, clear data or replace the signing key; the
-kept **API key** and blank **hc/2 sync credential** restore the legacy path
-without losing identity or preferences.
+preserved settings and Room history survive, and a blank **hc/2 sync credential**
+stops sync with a missing-key report (the v1 upload path is retired).
 
 ## Tests
 
@@ -132,7 +134,8 @@ Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdog
   the same limit. Per-window persisted progress plus requested-type/date
   tracking lets a re-claimed request finish across attempts.
 - **Unchanged paths.** Configured-lookback six-hourly sync, the manual **Sync
-  History Now** button and legacy `/v1/ingest/daily` upload behave as before.
+  History Now** button and remote-result acks behave as before. The legacy
+  `/v1/ingest/daily` upload was retired in 4.0.6; all uploads use hc/2.
 - **Retry, unsupported types and progress.** Retryable upload blocks
   (`upload_retry_pending`, `too_many_records`) defer the remote ack until the
   WorkManager retry instead of sending a terminal body; requested types matching
@@ -147,3 +150,18 @@ Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdog
   persisted first-unfinished window resume, UTC-today/3660-day date bounds,
   deferred retryable ack, unsupported-type blocking, claim-token refresh, and
   ack `read_start_date`/`read_end_date`/`windows` shape/status assembly checks.
+
+## 4.0.6 — legacy v1 upload path retired
+
+Version 4.0.6 (`versionCode 11`). In-place signed update of
+`com.example.watchdogbridge`, same signing key and no new Health Connect
+permission. The legacy `/v1/ingest/daily` upload path and its client code
+(`IngestApi`, `NetworkClient`, v1 models/hasher), the empty Samsung Health
+stubs and AAR, and stray `new*.sh` scripts are removed. The bridge uploads only
+hc/2 (`POST /v2/ingest/health-connect`). With no hc/2 credential the worker logs
+that the hc/2 key is missing and returns a non-retry failure without opening the
+database or making a network call; the app status and sync button report the
+missing hc/2 credential. Existing shared preferences (`device_id`, preserved
+legacy-unused `api_key`, `lookback_days`, hc/2 keys) and Room
+`daily_sync_state`/hc/2 tables survive the upgrade.
+`./gradlew --no-daemon testProdDebugUnitTest` (67 tests).

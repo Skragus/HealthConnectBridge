@@ -41,13 +41,17 @@ from absence.
 backfill and claimed remote requests are enqueued to the same
 `HealthConnectDailyWorker`, whose in-process mutex serializes sync runs. The
 retired hourly intraday worker/tags are cancelled on reconcile and never
-recreated. With no hc/2 credential configured, the legacy `/v1/ingest/daily`
-path remains in force; an hc/2 authorization rejection stops the run and is
-never silently downgraded to legacy.
+recreated. The bridge uploads only hc/2; the legacy `/v1/ingest/daily` upload
+path is removed. With no hc/2 credential configured, the worker logs that the
+hc/2 key is missing and stops with a non-retry outcome without any network
+call; an hc/2 authorization rejection stops the run and is never silently
+downgraded.
 *Evidence:* `ScheduleMigrationTest.upgradingCancelsOldJobsAndLeavesExactlyOnePeriodicSync`,
 `ScheduleMigrationTest.remoteCheckAndRemoteSyncSchedulingDeduplicates`,
 `Hc2EngineTest.authRejectionStopsWithoutFallbackAndKeepsPending`,
-`PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`.
+`PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
+`LegacyV1RetirementTest.missingHc2KeyStopsWithoutLegacyUploadOrRetry`,
+`LegacyV1RetirementTest.legacyV1UploadImplementationIsRemoved`.
 
 ## 2. hc/2 wire and digest contract
 
@@ -141,9 +145,11 @@ release.
 **C7. App identity and local state are preserved across in-place upgrades.**
 Production application id stays `com.example.watchdogbridge` (staging adds
 `.staging`). The app keeps the shared-preferences file
-`watchdog_bridge_prefs` (`device_id`, existing v1 `api_key`, `lookback_days`
-1–30) and Room database `watchdog_bridge_db`. The hc/2 credential is stored
-separately (`api_key_v2`, masked, never logged); blank restores legacy.
+`watchdog_bridge_prefs` (`device_id`, preserved legacy-unused v1 `api_key`,
+`lookback_days` 1–30) and Room database `watchdog_bridge_db`. The hc/2
+credential is stored separately (`api_key_v2`, masked, never logged); a blank
+credential stops sync with a missing-hc/2-key report (the v1 upload path is
+retired).
 Room migration 1 → 2 is additive (`hc2_pending_unit`, `hc2_window_state`,
 `hc2_change_token`, `hc2_pending_ack`) with no destructive fallback, keeping
 existing `daily_sync_state` acknowledgements. Never uninstall or clear app data
@@ -152,7 +158,8 @@ to resolve a signature or upgrade problem.
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
 `PreferencesContractTest.newInstallationGetsStableDeviceIdEpochAndBoundedLookback`,
 `PreferencesContractTest.lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite`,
-`ContractInvariantsTest.upgradeAndLegacySwitchHaveNoDestructiveFallback`.
+`ContractInvariantsTest.upgradeAndLegacySwitchHaveNoDestructiveFallback`,
+`LegacyV1RetirementTest.storedPreferencesAndSyncHistorySurviveMissingCredentialRun`.
 
 ## 4. Release and CI boundary
 

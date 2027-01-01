@@ -1,11 +1,14 @@
 package com.example.watchdogbridge
 
 import android.app.Application
+import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.*
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.watchdogbridge.network.RemoteSyncRequest
 import com.example.watchdogbridge.worker.*
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,10 +20,31 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class ScheduleMigrationTest {
+    /** Keeps enqueued work unfinished so scheduling/dedupe assertions test WorkManager, not worker runs. */
+    private class HangingWorker(
+        appContext: Context,
+        params: WorkerParameters,
+    ) : ListenableWorker(appContext, params) {
+        override fun startWork(): ListenableFuture<Result> = SettableFuture.create()
+    }
+
+    private fun testWorkManager(context: Application): WorkManager {
+        val config = Configuration.Builder()
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters,
+                ): ListenableWorker = HangingWorker(appContext, workerParameters)
+            })
+            .build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, config)
+        return WorkManager.getInstance(context)
+    }
+
     @Test fun upgradingCancelsOldJobsAndLeavesExactlyOnePeriodicSync() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
-        val manager = WorkManager.getInstance(context)
+        val manager = testWorkManager(context)
         val old = PeriodicWorkRequestBuilder<HealthConnectIntradayWorker>(1, TimeUnit.HOURS)
             .setInitialDelay(1, TimeUnit.DAYS).addTag("intraday_sync").build()
         manager.enqueueUniquePeriodicWork("HealthConnectIntradaySync", ExistingPeriodicWorkPolicy.KEEP, old).result.get()
@@ -37,8 +61,7 @@ class ScheduleMigrationTest {
 
     @Test fun remoteCheckAndRemoteSyncSchedulingDeduplicates() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
-        val manager = WorkManager.getInstance(context)
+        val manager = testWorkManager(context)
         WorkerUtil.scheduleRemoteChecks(context)
         WorkerUtil.scheduleRemoteChecks(context)
         Thread.sleep(300)
@@ -58,8 +81,7 @@ class ScheduleMigrationTest {
 
     @Test fun remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Application>()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
-        val manager = WorkManager.getInstance(context)
+        val manager = testWorkManager(context)
         val request = RemoteSyncRequest(
             id = "request-refresh",
             claimToken = "claim-1",

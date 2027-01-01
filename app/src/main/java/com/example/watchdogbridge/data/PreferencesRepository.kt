@@ -3,7 +3,6 @@ package com.example.watchdogbridge.data
 import android.content.Context
 import android.content.SharedPreferences
 import java.util.UUID
-import com.example.healthconnectbridge.BuildConfig
 
 class PreferencesRepository(context: Context) {
 
@@ -43,13 +42,14 @@ class PreferencesRepository(context: Context) {
         sharedPreferences.edit().putInt("lookback_days", days).apply()
     }
 
-    fun getApiKey(): String = sharedPreferences.getString("api_key", null) ?: BuildConfig.API_KEY
+    /** Preserved legacy v1 API key; retained for upgrade compatibility and unused for uploads. */
+    fun getApiKey(): String = sharedPreferences.getString("api_key", null) ?: ""
 
     fun setApiKey(key: String) {
         sharedPreferences.edit().putString("api_key", key.trim()).apply()
     }
 
-    /** Separate hc/2 ingestion credential; blank keeps the legacy v1 path. */
+    /** Separate hc/2 ingestion credential; blank stops sync with a missing-credential report. */
     fun getV2ApiKey(): String = sharedPreferences.getString("api_key_v2", null) ?: ""
 
     fun setV2ApiKey(key: String) {

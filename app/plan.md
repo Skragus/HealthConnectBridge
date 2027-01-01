@@ -1,5 +1,9 @@
 ## Android Bridge APK Plan
 
+Historical planning document, superseded by `README.md` and `CONTRACT.md`. The legacy
+`/v1/ingest/daily` upload path, `IngestApi` and Samsung Health code were removed in 4.0.6;
+the bridge uploads only hc/2.
+
 This plan covers the Android app that will export Samsung Health daily summaries to your existing FastAPI ingest API.
 
 ---

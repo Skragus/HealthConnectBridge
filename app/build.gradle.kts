@@ -5,7 +5,6 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.kotlin.serialization)
     id("kotlin-parcelize")
     alias(libs.plugins.ksp)
 }
@@ -85,18 +84,14 @@ android {
         create("staging") {
             dimension = "environment"
             applicationIdSuffix = ".staging"
-            val key = localProperties.getProperty("apiKey")?.replace("\"", "") ?: ""
             val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://kernel.skragus.me/"
             buildConfigField("String", "BASE_URL", "\"$url\"")
-            buildConfigField("String", "API_KEY", "\"$key\"")
             buildConfigField("Boolean", "WORKER_PROOF_OF_LIFE_ENABLED", "true")
         }
         create("prod") {
             dimension = "environment"
-            val key = localProperties.getProperty("apiKey")?.replace("\"", "") ?: ""
             val url = localProperties.getProperty("baseUrl")?.replace("\"", "") ?: "https://kernel.skragus.me/"
             buildConfigField("String", "BASE_URL", "\"$url\"")
-            buildConfigField("String", "API_KEY", "\"$key\"")
             buildConfigField("Boolean", "WORKER_PROOF_OF_LIFE_ENABLED", "false")
         }
     }
@@ -124,11 +119,8 @@ dependencies {
     implementation("org.jetbrains.kotlin:kotlin-parcelize-runtime")
     
     // Networking & Serialization
-    implementation(libs.retrofit)
-    implementation(libs.retrofit.converter.kotlinx.serialization)
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging.interceptor)
-    implementation(libs.kotlinx.serialization.json)
     implementation(libs.gson)
 
     // Background Work
