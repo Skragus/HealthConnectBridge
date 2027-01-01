@@ -36,11 +36,19 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
     companion object {
         // Serializes manual/backfill/remote requests with periodic work in this app process.
         private val syncMutex = Mutex()
+
+        /** Test seams; production defaults build the real database and hc/2 runner. */
+        @Volatile
+        internal var databaseProvider: (Context) -> AppDatabase = { AppDatabase.getDatabase(it) }
+
+        @Volatile
+        internal var hc2RunnerFactory: (Context, PreferencesRepository, AppDatabase) -> Hc2SyncRunner =
+            { context, prefs, database -> Hc2SyncRunner(context, prefs, database) }
     }
 
     override suspend fun doWork(): Result = syncMutex.withLock {
         val prefs = PreferencesRepository(applicationContext)
-        val database = AppDatabase.getDatabase(applicationContext)
+        val database = databaseProvider(applicationContext)
         val dao = database.dailySyncStateDao()
         val repo = HealthConnectRepository(applicationContext)
         NetworkClient.initialize(applicationContext)
@@ -132,7 +140,7 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         datedRemote: Boolean = false,
     ): Result {
         return try {
-            val runner = Hc2SyncRunner(applicationContext, prefs, database)
+            val runner = hc2RunnerFactory(applicationContext, prefs, database)
             runner.flushPendingAcks()
             val types = resolveRequestedTypes(remote.types)
             val outcome = runner.run(

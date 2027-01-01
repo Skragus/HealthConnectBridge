@@ -138,7 +138,9 @@ Version 4.0.4 (`versionCode 9`). In-place signed update of `com.example.watchdog
   WorkManager retry instead of sending a terminal body; requested types matching
   no supported record type report `blocking_reason: "unsupported_types"`; a
   refreshed claim token replaces unfinished one-time work for the same request
-  id; terminal dated acks clear `hc2_remote_progress`.
+  id; accepted dated acks clear `hc2_remote_progress` (retry or a 409
+  claim_conflict keeps persisted windows for the re-claim) and persisted
+  receipts are capped at 256.
 - **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (58 tests) adds
   capability URL, claim parsing and worker-input forwarding, configured-request
   defaults and legacy ack shape, restricted types, full-read checksum bypass,

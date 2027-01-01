@@ -5,7 +5,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import java.time.LocalDate
-import java.time.temporal.ChronoUnit
 
 /** Inclusive calendar-day window used for dated remote sync requests. */
 data class DayWindow(val start: LocalDate, val end: LocalDate) {
@@ -46,7 +45,7 @@ data class RemoteProgress(
             })
         }
         val receiptsJson = JsonArray()
-        receipts.forEach { receiptsJson.add(it) }
+        receipts.distinct().take(Hc2Json.MAX_RECEIPTS).forEach { receiptsJson.add(it) }
         val obj = JsonObject()
         obj.addProperty("request_id", requestId)
         obj.add("windows", windowsJson)
@@ -68,9 +67,9 @@ data class RemoteProgress(
                     val count = w.get("count")?.takeIf { it.isJsonPrimitive }?.asInt ?: return@mapNotNull null
                     AckWindow(start, end, count)
                 } ?: emptyList()
-                val receipts = obj.getAsJsonArray("receipts")?.mapNotNull { el ->
+                val receipts = (obj.getAsJsonArray("receipts")?.mapNotNull { el ->
                     el.takeIf { it.isJsonPrimitive }?.asString
-                } ?: emptyList()
+                } ?: emptyList()).take(Hc2Json.MAX_RECEIPTS)
                 RemoteProgress(requestId, windows, receipts)
             } catch (_: Exception) {
                 RemoteProgress(null)
@@ -145,7 +144,8 @@ class RemoteRangeOrchestrator(
         if (!sameRequest) {
             progressStore.save(RemoteProgress(requestId, emptyList(), emptyList()))
         }
-        val receipts = (if (sameRequest) stored.receipts else emptyList()).toMutableList()
+        val receipts = (if (sameRequest) stored.receipts else emptyList())
+            .take(Hc2Json.MAX_RECEIPTS).toMutableList()
         val completed = prior.toMutableList()
         val firstUnfinished = firstUnfinishedWindowIndex(planned, completed)
         val doneKeys = completed.map { it.startDate to it.endDate }.toMutableSet()
@@ -178,9 +178,11 @@ class RemoteRangeOrchestrator(
             }
             val count = report.units.filter { it.type != AGGREGATE_TYPE }.sumOf { it.count }
             completed.add(AckWindow(dayWindow.startDate, dayWindow.endDate, count))
-            report.receipts.forEach { receipts.add(it) }
+            report.receipts.forEach { receipt ->
+                if (receipts.size < Hc2Json.MAX_RECEIPTS && receipt !in receipts) receipts.add(receipt)
+            }
             doneKeys.add(key)
-            progressStore.save(RemoteProgress(requestId, completed.toList(), receipts.distinct()))
+            progressStore.save(RemoteProgress(requestId, completed.toList(), receipts.toList()))
         }
         val complete = planned.isNotEmpty() && planned.all {
             (it.startDate to it.endDate) in doneKeys
@@ -189,7 +191,7 @@ class RemoteRangeOrchestrator(
         return Outcome(
             reports = reports,
             windows = ordered,
-            receipts = receipts.distinct(),
+            receipts = receipts.toList(),
             requestedStartDate = startDate.toString(),
             requestedEndDate = endDate.toString(),
             readStartDate = ordered.minOfOrNull { it.startDate },

@@ -24,6 +24,9 @@ class Hc2SyncRunner(
     private val prefs: PreferencesRepository,
     private val database: AppDatabase,
     private val progressStore: RemoteProgressStore = PrefsRemoteProgressStore(prefs),
+    private val backendOverride: Hc2Backend? = null,
+    private val transportOverride: Hc2Transport? = null,
+    private val ackSender: (suspend (String, String) -> RemoteAck)? = null,
 ) {
     private val dao get() = database.hc2Dao()
     private val api get() = Hc2Api(
@@ -205,9 +208,9 @@ class Hc2SyncRunner(
         if (types.isEmpty()) {
             return unsupportedTypesResult(startDate, endDate, remoteRequestId != null && datedRemote)
         }
-        val backend = HealthConnectHc2Backend(context, prefs)
+        val backend = backendOverride ?: HealthConnectHc2Backend(context, prefs)
         val store = RoomHc2Store(dao)
-        val transport = object : Hc2Transport {
+        val transport = transportOverride ?: object : Hc2Transport {
             override suspend fun sendUnit(canonicalBody: String): SendResult =
                 api.sendUnit(canonicalBody)
         }
@@ -308,18 +311,32 @@ class Hc2SyncRunner(
                 createdAt = System.currentTimeMillis(),
             )
         )
+        // Resume progress is cleared by flushPendingAcks only when this ack is
+        // actually accepted; Retry or a 409 claim_conflict keeps it for re-claim.
         flushPendingAcks()
-        // Any terminal remote ack (succeeded, partial or failed) ends resume progress.
-        progressStore.clear()
     }
 
-    suspend fun flushPendingAcks() {
+    /** Deliver persisted acks; returns the per-request Kernel result. */
+    suspend fun flushPendingAcks(): Map<String, RemoteAck> {
+        val results = mutableMapOf<String, RemoteAck>()
+        val send: suspend (String, String) -> RemoteAck =
+            ackSender ?: { requestId, bodyJson -> api.reportResult(requestId, bodyJson) }
         for (ack in dao.allAcks()) {
-            when (val result = api.reportResult(ack.requestId, ack.bodyJson)) {
-                RemoteAck.Accepted, is RemoteAck.Conflict, is RemoteAck.Permanent -> dao.deleteAck(ack.requestId)
+            val result = send(ack.requestId, ack.bodyJson)
+            results[ack.requestId] = result
+            when (result) {
+                RemoteAck.Accepted -> {
+                    dao.deleteAck(ack.requestId)
+                    val open = progressStore.load()
+                    if (open.requestId == null || open.requestId == ack.requestId) {
+                        progressStore.clear()
+                    }
+                }
+                is RemoteAck.Conflict, is RemoteAck.Permanent -> dao.deleteAck(ack.requestId)
                 is RemoteAck.Unauthorized -> dao.deleteAck(ack.requestId)
                 RemoteAck.Retry -> dao.putAck(ack.copy(attempts = ack.attempts + 1))
             }
         }
+        return results
     }
 }
