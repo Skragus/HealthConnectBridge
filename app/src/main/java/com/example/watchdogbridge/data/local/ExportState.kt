@@ -75,6 +75,12 @@ interface ExportDao {
     @Query("SELECT hcRecordId FROM hc2_exported_record WHERE hcRecordId IN (:ids)")
     suspend fun ownedRecordIds(ids: List<String>): List<String>
 
+    @Query("SELECT clientRecordId FROM hc2_exported_record WHERE clientRecordId IN (:ids)")
+    suspend fun ownedClientRecordIds(ids: List<String>): List<String>
+
+    @Query("SELECT COUNT(*) FROM hc2_exported_record")
+    suspend fun exportedRecordCount(): Int
+
     @Query("SELECT COUNT(*) FROM hc2_export_queue WHERE state IN ('queued','retry')")
     suspend fun waitingCount(): Int
 

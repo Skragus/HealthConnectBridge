@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
     private val prefs by lazy { PreferencesRepository(applicationContext) }
     private var status by mutableStateOf("Historical sync runs every 6 hours")
     private var exportStatus by mutableStateOf("")
+    private var comparisonStatus by mutableStateOf("")
     private var activityStatus by mutableStateOf("")
     private var activityUsageAccess by mutableStateOf("")
     private var installedVersion by mutableStateOf("")
@@ -59,6 +60,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         status = SyncStatus.initialStatus(prefs.isHc2Configured())
         exportStatus = prefs.exportStatusLine()
+        comparisonStatus = prefs.comparisonStatusLine()
         activityStatus = prefs.activityStatusLine()
         activityUsageAccess = ActivityPermissions.usageAccessLabel(applicationContext)
         installedVersion = UpdateManager.installedVersionLabel(applicationContext)
@@ -106,12 +108,14 @@ class MainActivity : ComponentActivity() {
                                     exportEnabled = checked
                                     prefs.setExportEnabled(checked)
                                     exportStatus = prefs.exportStatusLine()
+                                    comparisonStatus = prefs.comparisonStatusLine()
                                     status = if (checked) "Meal export to Health Connect enabled" else "Meal export disabled"
                                 },
                             )
                             Text("Export meals to Health Connect (off by default)")
                         }
                         if (exportStatus.isNotBlank()) Text(exportStatus, style = MaterialTheme.typography.bodySmall)
+                        if (comparisonStatus.isNotBlank()) Text(comparisonStatus, style = MaterialTheme.typography.bodySmall)
                         Button(onClick = {
                             val days = lookback.toIntOrNull()
                             if (days == null || days !in 1..30) status = "Choose 1–30 lookback days"
@@ -292,6 +296,8 @@ class MainActivity : ComponentActivity() {
         // Usage Access can change while the owner is in system settings; refresh the label/status.
         activityUsageAccess = ActivityPermissions.usageAccessLabel(applicationContext)
         activityStatus = prefs.activityStatusLine()
+        exportStatus = prefs.exportStatusLine()
+        comparisonStatus = prefs.comparisonStatusLine()
     }
 
     private fun checkForUpdates(manual: Boolean) {
@@ -359,6 +365,7 @@ class MainActivity : ComponentActivity() {
             }
             val active = infos.firstOrNull { !it.state.isFinished }
             exportStatus = prefs.exportStatusLine()
+            comparisonStatus = prefs.comparisonStatusLine()
             status = "Historical worker: ${active?.state ?: "Not scheduled"}\nLookback: ${prefs.getLookbackDays()} days\nTransport: ${SyncStatus.transport(prefs.isHc2Configured())}\nLast successful sync: ${prefs.getLastSyncRun().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it) } ?: "Never"}"
         }
     }

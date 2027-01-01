@@ -6,6 +6,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.SyncStatus
+import com.example.watchdogbridge.data.comparison.NutritionComparisonRunner
 import com.example.watchdogbridge.data.export.NutritionExportRunner
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
 import com.example.watchdogbridge.data.hc2.SyncReport
@@ -47,6 +48,10 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         @Volatile
         internal var exportRunnerFactory: (Context, PreferencesRepository, AppDatabase) -> NutritionExportRunner =
             { context, prefs, database -> NutritionExportRunner.defaultRunner(context, prefs, database) }
+
+        @Volatile
+        internal var comparisonRunnerFactory: (Context, PreferencesRepository, AppDatabase) -> NutritionComparisonRunner =
+            { context, prefs, database -> NutritionComparisonRunner.defaultRunner(context, prefs, database) }
     }
 
     override suspend fun doWork(): Result = syncMutex.withLock {
@@ -143,6 +148,17 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             } catch (error: Throwable) {
                 Log.w("Hc2Export", "export pass failed error_type=${error.javaClass.simpleName}")
             }
+            // Weekly own-record readback comparison runs after the export pass under its
+            // own error boundary: a readback/report failure, rate limit, missing
+            // READ_NUTRITION permission or network error never fails, delays or alters
+            // inbound sync, its remote ack or the export pass.
+            try {
+                runComparisonPass(prefs, database)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                Log.w("Hc2Export", "comparison pass failed error_type=${error.javaClass.simpleName}")
+            }
             return inboundResult
         } catch (cancelled: CancellationException) {
             // WorkManager cancelled the coroutine (e.g. 10-minute limit): persist a
@@ -199,12 +215,49 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             failed = status.failed,
             permission = status.permission,
         )
+        if (status.status == "ok") {
+            prefs.setExportSuccess(System.currentTimeMillis())
+        }
         Log.i(
             "Hc2Export",
             "export status=${status.status} fetched=${status.fetched} written=${status.written} " +
                 "deleted=${status.deleted} rejected=${status.rejected} retry=${status.retry} " +
                 "receipts=${status.receiptsAccepted} waiting=${status.waiting} failed=${status.failed} " +
                 "permission=${status.permission}"
+        )
+    }
+
+    /**
+     * Weekly own-record comparison: only when export is opted in and the persisted gate is
+     * due (at most once per 7 days; a run within 7 days makes no provider read or network
+     * call). The attempt timestamp is persisted before the read so permission/read/network
+     * failures retry on the next weekly window, never in a tight loop. Logs carry counts
+     * and state only — never food names, bodies or credentials.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun runComparisonPass(prefs: PreferencesRepository, database: AppDatabase) {
+        if (!prefs.isExportEnabled()) {
+            Log.i("Hc2Export", "comparison status=disabled")
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (!prefs.isComparisonDue(now)) {
+            Log.i("Hc2Export", "comparison status=not_due")
+            return
+        }
+        prefs.setComparisonLastAt(now)
+        val runner = comparisonRunnerFactory(applicationContext, prefs, database)
+        val status = runner.run(enabled = true)
+        prefs.setComparisonStatus(
+            attemptAt = now,
+            status = status.status,
+            complete = status.complete,
+            readPermission = status.readPermission,
+        )
+        Log.i(
+            "Hc2Export",
+            "comparison status=${status.status} complete=${status.complete} days=${status.days} " +
+                "records=${status.records} rebuilt=${status.rebuilt} read_permission=${status.readPermission}"
         )
     }
 

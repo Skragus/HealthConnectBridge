@@ -2,6 +2,7 @@ package com.example.watchdogbridge.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.watchdogbridge.data.comparison.COMPARISON_INTERVAL_MS
 import java.util.UUID
 
 class PreferencesRepository(context: Context) {
@@ -17,10 +18,15 @@ class PreferencesRepository(context: Context) {
         private const val KEY_REMOTE_PROGRESS = "hc2_remote_progress"
         private const val KEY_EXPORT_ENABLED = "export_enabled"
         private const val KEY_EXPORT_LAST_ATTEMPT = "export_last_attempt"
+        private const val KEY_EXPORT_LAST_SUCCESS = "export_last_success"
         private const val KEY_EXPORT_LAST_STATUS = "export_last_status"
         private const val KEY_EXPORT_WAITING = "export_waiting"
         private const val KEY_EXPORT_FAILED = "export_failed"
         private const val KEY_EXPORT_PERMISSION = "export_permission"
+        private const val KEY_COMPARISON_LAST_AT = "comparison_last_at"
+        private const val KEY_COMPARISON_LAST_STATUS = "comparison_last_status"
+        private const val KEY_COMPARISON_LAST_COMPLETE = "comparison_last_complete"
+        private const val KEY_COMPARISON_READ_PERMISSION = "comparison_read_permission"
         private const val KEY_ACTIVITY_ENABLED = "activity_enabled"
         private const val KEY_ACTIVITY_API_KEY = "api_key_activity"
         private const val KEY_ACTIVITY_LAST_ATTEMPT = "activity_last_attempt"
@@ -115,13 +121,64 @@ class PreferencesRepository(context: Context) {
     fun getExportFailed(): Int = sharedPreferences.getInt(KEY_EXPORT_FAILED, 0)
     fun getExportPermission(): String = sharedPreferences.getString(KEY_EXPORT_PERMISSION, null) ?: "unknown"
 
+    /** Last successful export pass timestamp (count/state only). */
+    fun setExportSuccess(timestamp: Long) {
+        sharedPreferences.edit().putLong(KEY_EXPORT_LAST_SUCCESS, timestamp).apply()
+    }
+
+    fun getExportLastSuccess(): Long = sharedPreferences.getLong(KEY_EXPORT_LAST_SUCCESS, 0L)
+
+    /** Persisted weekly comparison gate: at most one readback/report per 7 days. */
+    fun setComparisonLastAt(timestamp: Long) {
+        sharedPreferences.edit().putLong(KEY_COMPARISON_LAST_AT, timestamp).commit()
+    }
+
+    fun getComparisonLastAt(): Long = sharedPreferences.getLong(KEY_COMPARISON_LAST_AT, 0L)
+
+    fun isComparisonDue(nowMs: Long): Boolean {
+        val last = getComparisonLastAt()
+        if (last <= 0L) return true
+        return nowMs - last >= COMPARISON_INTERVAL_MS
+    }
+
+    /** Last comparison summary (counts/state only, never food names or record contents). */
+    fun setComparisonStatus(attemptAt: Long, status: String, complete: Boolean, readPermission: String) {
+        sharedPreferences.edit()
+            .putLong(KEY_COMPARISON_LAST_AT, attemptAt)
+            .putString(KEY_COMPARISON_LAST_STATUS, status)
+            .putBoolean(KEY_COMPARISON_LAST_COMPLETE, complete)
+            .putString(KEY_COMPARISON_READ_PERMISSION, readPermission)
+            .apply()
+    }
+
+    fun getComparisonLastStatus(): String = sharedPreferences.getString(KEY_COMPARISON_LAST_STATUS, null) ?: ""
+    fun getComparisonLastComplete(): Boolean = sharedPreferences.getBoolean(KEY_COMPARISON_LAST_COMPLETE, false)
+    fun getComparisonReadPermission(): String =
+        sharedPreferences.getString(KEY_COMPARISON_READ_PERMISSION, null) ?: "unknown"
+
     /** One-line UI export status: never includes food names or record contents. */
     fun exportStatusLine(): String {
         if (!isExportEnabled()) return "Export to Health Connect: off"
         val last = getExportLastAttempt().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "Never"
+        val lastExport = getExportLastSuccess().takeIf { it > 0 }
+            ?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "Never"
         val status = getExportLastStatus().ifBlank { "not run" }
-        return "Export: $status · last attempt: $last · waiting: ${getExportWaiting()} · " +
-            "failed: ${getExportFailed()} · permission: ${getExportPermission()}"
+        return "Export: $status · last attempt: $last · last export: $lastExport · waiting: ${getExportWaiting()} · " +
+            "failed: ${getExportFailed()} · write permission: ${getExportPermission()} · " +
+            "read permission: ${getComparisonReadPermission()}"
+    }
+
+    /** One-line UI comparison state: last comparison time and complete/incomplete, no meal names. */
+    fun comparisonStatusLine(): String {
+        val last = getComparisonLastAt().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "Never"
+        val status = getComparisonLastStatus().ifBlank { "not run" }
+        val completeness = when {
+            getComparisonLastAt() <= 0L -> "unknown"
+            getComparisonLastComplete() -> "complete"
+            else -> "incomplete"
+        }
+        return "Comparison: $status · last comparison: $last · $completeness · " +
+            "read permission: ${getComparisonReadPermission()}"
     }
 
     /**

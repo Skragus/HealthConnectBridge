@@ -437,6 +437,26 @@ collection is off, enabled, failing or stalled.
 `ScheduleMigrationTest.activityScheduleIsSeparateSixHourUniqueJobAndKeepsOneAcrossRebootUpgrade`,
 `ContractInvariantsTest.activityCollectionIsOptInPrivacyFilteredAndIndependentOfHealthSync`.
 
+## 9. Weekly exported-meal readback comparison
+
+**C15. Weekly own-record readback comparison is opt-in, read-only and honest about incompleteness.** Once outbound export is enabled the bridge reads back only its own `NutritionRecord`s (client id prefix `contextkernel:` or this app's package data origin) for the last 30 inclusive UTC days and reports IDs, versions and calories per UTC day to `POST /api/hc-export/comparison` at most once per 7 days. The weekly gate is persisted (`comparison_last_at` in the shared preferences; additive, no Room migration) and a run within 7 days makes no provider read and no comparison network call; while export is off there is no readback or comparison network call. The pass runs in the same serialized worker after inbound hc/2 sync and the export pass under its own error boundary, so a readback/report failure, rate limit, missing `READ_NUTRITION` permission or network error never fails, delays or alters inbound sync, its remote ack or the export pass, and the attempt timestamp is persisted before the read so retries are bounded to the next weekly window. Provider reads page with `pageToken`, pace calls and never write, update or delete Health Connect records. A missing permission, partial/failed/cancelled read, repeated page token or page-bound stop is reported as `complete: false` at report and affected-day level with the records actually read — never converted to zero/absent — and ContextKernel creates missing findings only where both levels are complete. The report body carries `range_start`, `range_end`, `complete` and days with `day`, `complete`, `count`, calorie sum (null when incomplete or any record calories unknown, never zero) and `records` (`client_record_id`, optional `hc_record_id`, positive `version`, optional finite non-negative `calories_kcal`), respects the server bounds (≤62 days, ≤200 records/day, ≤2000 records total, ≤1,000,000 bytes) by flagging/truncating incomplete instead of sending an invalid body, and uses the same `401`/`403`/`429`/`5xx`/network classification as the export endpoints. The readback also rebuilds `hc2_exported_record` from records present in Health Connect (client id, Health Connect id, version, `writtenAt`) without writing any Health Connect record: rows for records not seen are kept, existing content-hash/written-at for the same Health Connect id are preserved, a record without a provider id is keyed by client id so the own-deletion filter still recognises it, the rebuild is idempotent, and a matching rebuilt version prevents a duplicate export write after reinstall. Settings shows last export, waiting, failed, write/read permission state and last comparison time with complete/incomplete, derived from local state; no food names, meal titles, record bodies or credentials appear in logs, status lines, receipts, comparison bodies or error strings.
+*Evidence:* `ComparisonTest.ownRecordsFilterExcludesForeignClientIdsAndForeignPackageOrigins`,
+`ComparisonTest.providerPagingDetectsRepeatedTokenPartialFailureAndMissingPermission`,
+`ComparisonTest.completeReadBuildsReportMatchingServerContract`,
+`ComparisonTest.incompleteReadIsReportedAsIncompleteNeverZero`,
+`ComparisonTest.permissionMissingReportsIncompleteAndNeverCallsProviderRead`,
+`ComparisonTest.providerExceptionIsIsolatedAndReportedIncomplete`,
+`ComparisonTest.reportBoundsCapOversizedDayAndTotalAndMarkIncomplete`,
+`ComparisonTest.invalidOwnIdsOrVersionsMarkTheAffectedDayIncompleteInsteadOfInvalidBody`,
+`ComparisonTest.transportClassificationMirrorsExportAndFailureStopsWithoutRetryLoop`,
+`ComparisonTest.weeklyGateAndStatusLinesArePersistedCountsOnly`,
+`ComparisonTest.reinstallRebuildsIndexWithoutHealthConnectWritesAndPreservesDedupe`,
+`ComparisonWorkerTest.weeklyComparisonRunsAfterInboundAndExportOnceThenSkipsWithinSevenDays`,
+`ComparisonWorkerTest.comparisonOffWhenExportDisabledMakesNoProviderReadOrNetwork`,
+`ComparisonWorkerTest.comparisonPermissionReadAndNetworkFailuresNeverAlterInboundOrExport`,
+`ComparisonWorkerTest.settingsStatusShowsLastExportWaitingFailedPermissionsAndComparisonWithoutFoodNames`,
+`ContractInvariantsTest.weeklyComparisonIsReadOnlyOptInAndHonestAboutIncompleteReads`.
+
 ## Not part of this contract
 
 Release notes and one-time acceptance criteria for specific versions (for
