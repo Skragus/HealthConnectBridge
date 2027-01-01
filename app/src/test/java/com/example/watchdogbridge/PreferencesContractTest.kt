@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.SyncStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -42,9 +43,12 @@ class PreferencesContractTest {
             context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString("api_key_v2", null),
         )
 
-        // Blank hc/2 credential restores the legacy path without touching v1 key or device id.
+        // Blank hc/2 credential stops sync with a missing-hc/2-key report (CONTRACT C2/C7:
+        // the v1 upload path is retired); the preserved v1 key and device id are untouched.
         prefs.setV2ApiKey("")
         assertFalse(prefs.isHc2Configured())
+        assertEquals(SyncStatus.MISSING_HC2_KEY, SyncStatus.initialStatus(prefs.isHc2Configured()))
+        assertTrue(SyncStatus.transport(prefs.isHc2Configured()).contains("hc/2 sync credential missing"))
         assertEquals("legacy-device", prefs.getDeviceId())
         assertEquals("store-legacy-device", prefs.getEpoch())
         assertEquals("legacy-v1-key", prefs.getApiKey())

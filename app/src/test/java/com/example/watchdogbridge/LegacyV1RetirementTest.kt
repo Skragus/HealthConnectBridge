@@ -2,6 +2,7 @@ package com.example.watchdogbridge
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
@@ -19,6 +20,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 
 /** Permanent regression tests for the retired v1 upload path and missing hc/2 credential handling. */
@@ -60,12 +62,23 @@ class LegacyV1RetirementTest {
             throw AssertionError("missing hc/2 key must not run the hc/2 runner")
         }
         try {
+            ShadowLog.clear()
             val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context).build()
             val result = worker.doWork()
             assertTrue("missing hc/2 key must return a non-retry failure", result is ListenableWorker.Result.Failure)
             assertFalse("missing hc/2 key must not schedule a retry loop", result is ListenableWorker.Result.Retry)
             assertFalse("no database work should start without hc/2", databaseRequested)
             assertFalse("no hc/2 runner should start without hc/2", runnerCreated)
+            // CONTRACT C2: the worker logs the missing hc/2 key reason, not a legacy v1 error.
+            val logs = ShadowLog.getLogs()
+            assertTrue(
+                "missing hc/2 key must log SyncStatus.MISSING_HC2_KEY_REASON under Hc2Sync",
+                logs.any {
+                    it.tag == "Hc2Sync" &&
+                        it.msg == SyncStatus.MISSING_HC2_KEY_REASON &&
+                        it.type == Log.WARN
+                },
+            )
             // The stored legacy key alone never enables upload.
             assertFalse(PreferencesRepository(context).isHc2Configured())
         } finally {
@@ -125,6 +138,9 @@ class LegacyV1RetirementTest {
             repoRoot(),
             "app/src/main/java/com/example/watchdogbridge/MainActivity.kt",
         ).readText()
+        // Wiring guard only: MainActivity is a Compose activity whose status is not reachable in
+        // unit tests without Compose test deps, so behaviour is asserted through SyncStatus above
+        // and the worker/preferences tests; these source assertions just keep the wiring intact.
         assertTrue("MainActivity must report the missing hc/2 key on launch", main.contains("SyncStatus.initialStatus"))
         assertTrue("sync precondition must be the hc/2 credential", main.contains("if (!prefs.isHc2Configured())"))
         assertTrue("sync status must use the hc/2 transport label", main.contains("SyncStatus.transport"))
