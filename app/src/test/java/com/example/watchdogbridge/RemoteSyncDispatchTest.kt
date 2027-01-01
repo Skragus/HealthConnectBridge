@@ -7,6 +7,7 @@ import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.hc2.AGGREGATE_TYPE
 import com.example.watchdogbridge.data.hc2.AckWindow
 import com.example.watchdogbridge.data.hc2.AggregateRead
 import com.example.watchdogbridge.data.hc2.CanonicalJson
@@ -37,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -80,6 +82,7 @@ class RemoteSyncDispatchTest {
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         val reads = mutableListOf<Pair<Instant, Instant>>()
+        var aggregateCalls = 0
         private var cancelled = false
         override suspend fun grantedPermissions(): Set<String> = granted
         override suspend fun readRecordsBounded(
@@ -96,8 +99,10 @@ class RemoteSyncDispatchTest {
             if (type == failType && failure != null) throw failure
             return readResults[type] ?: TypeRead.Complete(emptyList())
         }
-        override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead =
-            AggregateRead.Value(0)
+        override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead {
+            aggregateCalls++
+            return AggregateRead.Value(0)
+        }
         override suspend fun changesToken(type: String): String? = null
         override suspend fun drainChanges(type: String, token: String): ChangesDrain =
             ChangesDrain(emptyList(), emptyList(), token, false)
@@ -114,13 +119,14 @@ class RemoteSyncDispatchTest {
         override fun clear() {}
     }
 
-    private class FakeTransport : Hc2Transport {
+    private class FakeTransport(private val scripted: Map<Int, SendResult> = emptyMap()) : Hc2Transport {
         val sent = mutableListOf<String>()
         private var counter = 0
         override suspend fun sendUnit(canonicalBody: String): SendResult {
             sent.add(canonicalBody)
             val obj = JsonParser.parseString(canonicalBody).asJsonObject
             counter++
+            scripted[counter]?.let { return it }
             val state = obj.get("state").asString
             val records = obj.getAsJsonArray("records")
             val digest = when {
@@ -944,6 +950,142 @@ class RemoteSyncDispatchTest {
             assertEquals("2026-11-07", run.range!!.readStartDate)
             assertEquals("2026-12-19", run.range!!.readEndDate)
             assertTrue("progress is saved after each window", progressStore.saves.size >= 7)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun multiUnitTypeWithAcceptedThenPendingUnitIsNotCheckpointedOrCompleted() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val start = LocalDate.parse("2026-12-01")
+        val end = LocalDate.parse("2026-12-01")
+        val types = listOf("NutritionRecord")
+        val granted = setOf("android.permission.health.READ_NUTRITION")
+        // More than MAX_UNIT_RECORDS forces a two-page (multi-unit) type.
+        val records = (1..1001).map { index ->
+            JsonParser.parseString(
+                """{"metadata":{"id":"rec-$index","clientRecordVersion":1,"dataOrigin":{"packageName":"test.writer"}},"startTime":"2026-12-01T01:00:00Z","endTime":"2026-12-01T02:00:00Z"}"""
+            )
+        }
+        for (blocking in listOf("upload_retry_pending", "page_conflict")) {
+            val database = AppDatabase.testInstance(context)
+            try {
+                val progressStore = MemoryProgressStore()
+                val backend = FakeBackend(
+                    granted = granted,
+                    readResults = mapOf("NutritionRecord" to TypeRead.Complete(records)),
+                )
+                val scripted = if (blocking == "upload_retry_pending") {
+                    // deliver retries a Retryable once before leaving the unit pending.
+                    mapOf(2 to SendResult.Retryable(503, "unavailable"), 3 to SendResult.Retryable(503, "unavailable"))
+                } else {
+                    mapOf(2 to SendResult.Conflict("page_conflict"))
+                }
+                val transport = FakeTransport(scripted)
+                val runner = Hc2SyncRunner(
+                    context, prefs, database, progressStore,
+                    backendOverride = backend, transportOverride = transport,
+                    ackSender = { _, _ -> RemoteAck.Accepted },
+                )
+                val run = runner.run(
+                    start, end, ZoneOffset.UTC, types, fullRead = false,
+                    remoteRequestId = "req-multi-$blocking", resumed = false, datedRemote = true,
+                )
+                assertNotNull(run.range)
+                assertFalse("a type with a pending $blocking unit must not complete the window", run.range!!.complete)
+                assertTrue(run.range!!.windows.isEmpty())
+                val persisted = RemoteProgress.parse(progressStore.raw)
+                val checkpoint = persisted.checkpointFor(start.toString(), end.toString())
+                assertNotNull("the unfinished window keeps a checkpoint", checkpoint)
+                assertTrue(
+                    "no type may be checkpointed from a $blocking report",
+                    checkpoint!!.completedTypes.isEmpty(),
+                )
+                assertEquals("NutritionRecord", checkpoint.lastType)
+                if (blocking == "upload_retry_pending") {
+                    assertTrue(run.needsRetry)
+                    assertFalse("retryable blocking defers the terminal ack", Hc2SyncRunner.shouldReportRemote(run))
+                } else {
+                    assertFalse(run.needsRetry)
+                    val ack = Hc2SyncRunner.buildRemoteAck("phone-1", "tok-1", run.merged(), run.range)
+                    assertNotEquals("a $blocking report must not produce a succeeded ack", "succeeded", ack.status)
+                    assertTrue(
+                        "a $blocking report names its blocking reason",
+                        ack.blockingReason!!.startsWith("page_conflict"),
+                    )
+                }
+
+                // A resumed claim must re-read/replay the type instead of skipping the window.
+                val resumedBackend = FakeBackend(
+                    granted = granted,
+                    readResults = mapOf("NutritionRecord" to TypeRead.Complete(records)),
+                )
+                val resumedTransport = FakeTransport()
+                val resumedRunner = Hc2SyncRunner(
+                    context, prefs, database, progressStore,
+                    backendOverride = resumedBackend, transportOverride = resumedTransport,
+                    ackSender = { _, _ -> RemoteAck.Accepted },
+                )
+                val resumed = resumedRunner.run(
+                    start, end, ZoneOffset.UTC, types, fullRead = false,
+                    remoteRequestId = "req-multi-$blocking", resumed = true, datedRemote = true,
+                )
+                assertTrue("the resumed claim completes the window", resumed.range!!.complete)
+                assertEquals(1, resumed.range!!.windows.size)
+                assertTrue(
+                    "the unfinished type is re-read or replayed on resume, never skipped",
+                    resumedTransport.sent.isNotEmpty(),
+                )
+            } finally {
+                database.close()
+            }
+        }
+    }
+
+    @Test
+    fun datedStepsRequestCheckpointsStepsAndAggregateItemsAndCompletesWindow() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val prefs = PreferencesRepository(context)
+        val database = AppDatabase.testInstance(context)
+        try {
+            val progressStore = MemoryProgressStore()
+            val steps = JsonParser.parseString(
+                """{"metadata":{"id":"steps-1","clientRecordVersion":1,"dataOrigin":{"packageName":"test.writer"}},"startTime":"2026-12-01T01:00:00Z","endTime":"2026-12-01T02:00:00Z"}"""
+            )
+            val backend = FakeBackend(
+                granted = setOf("android.permission.health.READ_STEPS"),
+                readResults = mapOf("StepsRecord" to TypeRead.Complete(listOf(steps))),
+            )
+            val transport = FakeTransport()
+            val runner = Hc2SyncRunner(
+                context, prefs, database, progressStore,
+                backendOverride = backend, transportOverride = transport,
+                ackSender = { _, _ -> RemoteAck.Accepted },
+            )
+            val start = LocalDate.parse("2026-12-01")
+            val end = LocalDate.parse("2026-12-02")
+            val run = runner.run(
+                start, end, ZoneOffset.UTC, listOf("StepsRecord"),
+                fullRead = false, remoteRequestId = "req-steps-aggregate", resumed = false, datedRemote = true,
+            )
+            assertNotNull(run.range)
+            assertTrue("the steps window completes with its aggregate", run.range!!.complete)
+            assertEquals(1, run.range!!.windows.size)
+            assertEquals("2026-12-01", run.range!!.windows.single().startDate)
+            assertEquals("2026-12-02", run.range!!.windows.single().endDate)
+            assertEquals("the StepsRecord item reads the window once", 1, backend.reads.size)
+            assertEquals(
+                "the aggregate branch checkpoints StepsAggregate so the separate aggregate item is skipped",
+                2,
+                backend.aggregateCalls,
+            )
+            val sentTypes = transport.sent.map { JsonParser.parseString(it).asJsonObject.get("type").asString }
+            assertTrue("the steps record unit is sent", "StepsRecord" in sentTypes)
+            assertEquals("one aggregate unit per day is sent", 2, sentTypes.count { it == AGGREGATE_TYPE })
+            val ack = Hc2SyncRunner.buildRemoteAck("phone-1", "tok-steps", run.merged(), run.range)
+            assertEquals("succeeded", ack.status)
         } finally {
             database.close()
         }

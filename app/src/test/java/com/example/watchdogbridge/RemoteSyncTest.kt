@@ -943,4 +943,68 @@ class RemoteSyncTest {
         assertEquals(1, resumed.windows.size)
         assertEquals(4, resumed.windows.single().count)
     }
+
+    @Test
+    fun blockedMultiUnitReportDoesNotCheckpointTypeOrCompleteWindow() = runBlocking {
+        val at = Instant.parse("2026-03-06T03:00:00Z")
+        for (blocking in listOf("upload_retry_pending", "page_conflict", "request_conflict_identity")) {
+            val store = MemoryProgressStore()
+            val orchestrator = RemoteRangeOrchestrator(store)
+            val start = LocalDate.parse("2026-01-01")
+            val end = LocalDate.parse("2026-01-02")
+            val items = listOf("NutritionRecord")
+            // A multi-unit type accepted its first unit and then hit a pending/conflict
+            // unit: the report records only the accepted unit plus the blocking reason.
+            val partialUnitReport = SyncReport(
+                at, at,
+                listOf(UnitSummary("NutritionRecord", "complete", 1000, "receipt-1", false)),
+                sortedMapOf("complete" to 1, "units" to 1, "records_stored" to 1000, "records_unchanged" to 0),
+                false, blocking, listOf("receipt-1"),
+            )
+            val outcome = orchestrator.run("req-blocked-$blocking", start, end, resumed = false, items) { _, _ ->
+                partialUnitReport
+            }
+            assertFalse("a $blocking report must not complete the window", outcome.complete)
+            assertTrue(outcome.windows.isEmpty())
+            val persisted = RemoteProgress.parse(store.raw)
+            val checkpoint = persisted.checkpointFor("2026-01-01", "2026-01-02")
+            assertNotNull("the unfinished window keeps a checkpoint", checkpoint)
+            assertTrue(
+                "no type may be checkpointed from a $blocking report",
+                checkpoint!!.completedTypes.isEmpty(),
+            )
+            assertEquals("NutritionRecord", checkpoint.lastType)
+            val range = Hc2SyncRunner.RemoteRangeOutcome(
+                requestedStartDate = outcome.requestedStartDate,
+                requestedEndDate = outcome.requestedEndDate,
+                readStartDate = outcome.readStartDate,
+                readEndDate = outcome.readEndDate,
+                windows = outcome.windows,
+                complete = outcome.complete,
+                receipts = outcome.receipts,
+                checkpoint = outcome.lastActive,
+            )
+            val run = Hc2SyncRunner.RunResult(outcome.reports, outcome.needsRetry, outcome.authRejected, range)
+            val ack = Hc2SyncRunner.buildRemoteAck("phone-1", "tok-1", run.merged(), range)
+            assertNotEquals("a $blocking report must not produce a succeeded ack", "succeeded", ack.status)
+            assertTrue(
+                "a $blocking report names its blocking reason",
+                ack.blockingReason!!.startsWith(blocking),
+            )
+        }
+    }
+
+    @Test
+    fun wholeWindowReportWithoutAcknowledgedUnitsStaysUnfinished() = runBlocking {
+        val store = MemoryProgressStore()
+        val orchestrator = RemoteRangeOrchestrator(store)
+        val start = LocalDate.parse("2026-01-01")
+        val end = LocalDate.parse("2026-01-02")
+        val at = Instant.parse("2026-03-06T03:00:00Z")
+        val empty = SyncReport(at, at, emptyList(), sortedMapOf("units" to 0), false, null, emptyList())
+        val outcome = orchestrator.run("req-empty-window", start, end, resumed = false) { empty }
+        assertFalse("a window with no acknowledged unit must stay unfinished", outcome.complete)
+        assertTrue(outcome.windows.isEmpty())
+        assertTrue(RemoteProgress.parse(store.raw).windows.isEmpty())
+    }
 }

@@ -390,7 +390,8 @@ class RemoteRangeOrchestrator(
             val unfinished = report.blockingReason != null ||
                 (report.counts["failed"] ?: 0) > 0 ||
                 (report.counts["partial"] ?: 0) > 0 ||
-                report.units.any { it.state in SyncReport.FAILURE_STATES }
+                report.units.any { it.state in SyncReport.FAILURE_STATES } ||
+                report.units.none { it.state == "complete" || it.state == "unchanged" }
             if (report.blockingReason == "upload_retry_pending" || report.blockingReason == "too_many_records") {
                 needsRetry = true
             }
@@ -549,9 +550,16 @@ class RemoteRangeOrchestrator(
         )
     }
 
-    /** Items of [report] that completed cleanly for [item] (never a failing, stop or partial unit). */
+    /**
+     * Items of [report] that completed cleanly for [item] (never a failing, stop or
+     * partial unit). A blocked report (retry-pending upload, page/request conflict,
+     * rejected unit) may have recorded only the units accepted before the stop; the
+     * pending unit has no summary, so nothing from a blocked report is checkpointed.
+     */
     private fun completedItems(report: SyncReport, item: String): List<String> {
         if (report.authRejected) return emptyList()
+        if (report.blockingReason != null) return emptyList()
+        if ((report.counts["failed"] ?: 0) > 0 || (report.counts["partial"] ?: 0) > 0) return emptyList()
         val byType = report.units.groupBy { it.type }
         fun clean(type: String): Boolean {
             val units = byType[type] ?: return false
