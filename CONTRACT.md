@@ -167,11 +167,15 @@ credential stops sync with a missing-hc/2-key report (the v1 upload path is
 retired).
 Room migrations are additive with no destructive fallback: 1 → 2 adds
 `hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`, `hc2_pending_ack`
-keeping existing `daily_sync_state` acknowledgements, and 2 → 3 adds the
-transient bounded read spool `hc2_read_spool` keeping every existing hc/2 row.
+keeping existing `daily_sync_state` acknowledgements, 2 → 3 adds the
+transient bounded read spool `hc2_read_spool` keeping every existing hc/2 row,
+and 3 → 4 adds the opt-in export queue `hc2_export_queue` and the retained
+written-record index `hc2_exported_record` keeping every existing hc/2, spool
+and export row.
 Never uninstall or clear app data to resolve a signature or upgrade problem.
 *Evidence:* `Hc2MigrationTest.upgradesRoomWithoutDestructiveFallbackAndKeepsLegacyAckHistory`,
 `Hc2MigrationTest.upgradesV2ToV3AdditivelyKeepingHc2Rows`,
+`Hc2MigrationTest.upgradesV3ToV4AdditivelyKeepingHc2ExportAndLegacyRows`,
 `PreferencesContractTest.epochIsDerivedFromPreservedDeviceIdAndLegacyPreferencesSurvive`,
 `PreferencesContractTest.newInstallationGetsStableDeviceIdEpochAndBoundedLookback`,
 `PreferencesContractTest.lookbackDaysAreClampedOnReadAndRejectedOutOfRangeOnWrite`,
@@ -273,6 +277,54 @@ ack (`worker_cancelled`) that the next worker start flushes.
 `RemoteSyncDispatchTest.datedRequestWithUnreadableTypeAcksTerminalFailureNamingType`,
 `RemoteSyncDispatchTest.workerCancellationPersistsTerminalRemoteAck`,
 `RemoteSyncDispatchTest.workerErrorPersistsTerminalRemoteAckWithoutRetryLoop`.
+
+## 7. Outbound nutrition export
+
+**C13. Outbound nutrition export is opt-in, resumable and echo-safe.** The
+bridge writes ContextKernel-owned nutrition records to Health Connect only when
+the export switch is enabled (off by default); while off the export pass makes
+no export network call and no Health Connect write, and inbound sync is
+unchanged. When enabled the pass runs inside the same serialized worker right
+after inbound hc/2 sync under its own error boundary, so export failures, a
+rate limit or a refused `WRITE_NUTRITION` permission never fail, delay or alter
+inbound sync or its remote ack. Fetched pending items are persisted in Room
+before any Health Connect write or receipt; `present` items map exactly
+(`contextkernel:<entry id>` client id, `clientRecordVersion`, manual-entry
+metadata, `+00:00` offsets, slot meal type, known energy/macros only — unknown
+macros are omitted, never zero); `absent` items delete by client record id.
+Per-item outcomes are persisted before receipts are sent; receipts are at most
+100 items and queue rows are removed only after a 200 response; stops, 429s and
+crashes resume from the queue without doubles or gaps and retries are bounded.
+Inbound hc/2 nutrition reads skip the bridge's own exported records (client id
+prefix or own package data origin) and own deleted record ids are filtered from
+the hc/2 delete upload path.
+*Evidence:* `ExportSyncTest.disabledMakesNoNetworkOrProviderOrStoreCalls`,
+`ExportSyncTest.permissionRefusalDoesNothingAndReportsPermissionMissing`,
+`ExportSyncTest.persistHappensBeforeWriteAndReceiptOnlyAfterOutcomePersist`,
+`ExportSyncTest.writePresentMapsExactFieldsAndUnknownMacrosAreOmittedNeverZero`,
+`ExportSyncTest.replaceBumpsVersionAndSameVersionIdenticalRecordIsNotRewritten`,
+`ExportSyncTest.deleteUsesClientRecordIdAndReportsNoHcRecordId`,
+`ExportSyncTest.receiptStatesCoverWrittenDeletedRejectedRetryAndRetryResumes`,
+`ExportSyncTest.receiptFailureKeepsQueueAndNextRunResendsWithoutRewriting`,
+`ExportSyncTest.fetchRateLimitStopsPassAndKeepsPersistedRows`,
+`ExportSyncTest.fetchAuthAndPermissionFailuresStopWithoutRetryLoop`,
+`ExportSyncTest.paginationFollowsCursorAndBatchesReceiptsAtMost100`,
+`ExportSyncTest.repeatedCursorAndPageBoundStopTheFetchLoop`,
+`ExportSyncTest.crashAfterPersistResumesWithoutDoublesAndGap`,
+`ExportSyncTest.crashBetweenHealthConnectWriteAndOutcomePersistDedupesWithoutDoubles`,
+`ExportSyncTest.providerRateLimitStopsPassAndKeepsRemainingRowsQueued`,
+`ExportSyncTest.retryAttemptsAreBoundedAndEndRejected`,
+`ExportSyncTest.providerErrorsAreClassifiedAsTypedSafeOutcomesWithoutMessages`,
+`ExportSyncTest.ownNutritionRecordsAreSkippedOnInboundRead`,
+`Hc2EngineTest.ownExportedNutritionDeletionIsFilteredFromHc2DeleteUpload`,
+`Hc2EngineTest.ownOnlyNutritionDeletionsAdvanceCursorWithoutUploadingDeletes`,
+`Hc2EngineTest.ownedFilterFailureFailsClosedAndKeepsChangesPlace`,
+`ExportWorkerTest.exportOffByDefaultMakesNoExportCallsAndInboundAckSucceeds`,
+`ExportWorkerTest.exportFailureNeverFailsInboundSyncOrRemoteAck`,
+`ExportWorkerTest.refusedWriteNutritionPermissionLeavesInboundSyncAndAckWorking`,
+`ExportWorkerTest.exportRunsAfterInboundWritesAndReceiptsAndStatusHasNoFoodNames`,
+`Hc2MigrationTest.upgradesV3ToV4AdditivelyKeepingHc2ExportAndLegacyRows`,
+`ContractInvariantsTest.exportOutboundIsOptInHeaderBoundAndEchoSafe`.
 
 ## Not part of this contract
 

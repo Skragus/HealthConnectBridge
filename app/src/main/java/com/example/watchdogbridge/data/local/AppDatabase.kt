@@ -15,13 +15,16 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         Hc2ChangeToken::class,
         Hc2PendingAck::class,
         Hc2SpoolPage::class,
+        Hc2ExportQueueRow::class,
+        Hc2ExportedRecord::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dailySyncStateDao(): DailySyncStateDao
     abstract fun hc2Dao(): Hc2Dao
+    abstract fun exportDao(): ExportDao
 
     companion object {
         @Volatile
@@ -73,13 +76,34 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Additive v3 -> v4: opt-in export queue and written-record index; no existing table touched. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_export_queue` (" +
+                        "`clientRecordId` TEXT NOT NULL, `entryId` TEXT NOT NULL, " +
+                        "`wanted` TEXT NOT NULL, `version` INTEGER NOT NULL, " +
+                        "`contentHash` TEXT, `hcRecordId` TEXT, `recordJson` TEXT, " +
+                        "`state` TEXT NOT NULL, `lastError` TEXT, `attempts` INTEGER NOT NULL, " +
+                        "`receiptPending` INTEGER NOT NULL, `fetchedAt` INTEGER NOT NULL, " +
+                        "`updatedAt` INTEGER NOT NULL, PRIMARY KEY(`clientRecordId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `hc2_exported_record` (" +
+                        "`hcRecordId` TEXT NOT NULL, `clientRecordId` TEXT NOT NULL, " +
+                        "`version` INTEGER NOT NULL, `contentHash` TEXT, " +
+                        "`writtenAt` INTEGER NOT NULL, PRIMARY KEY(`hcRecordId`))"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "watchdog_bridge_db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
                 INSTANCE = instance
                 instance
             }

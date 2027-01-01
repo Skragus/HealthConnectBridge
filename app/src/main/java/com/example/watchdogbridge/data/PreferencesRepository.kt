@@ -15,6 +15,12 @@ class PreferencesRepository(context: Context) {
         private const val KEY_SETUP_COMPLETED = "setup_completed"
         private const val KEY_LAST_SYNC_RUN = "last_sync_run"
         private const val KEY_REMOTE_PROGRESS = "hc2_remote_progress"
+        private const val KEY_EXPORT_ENABLED = "export_enabled"
+        private const val KEY_EXPORT_LAST_ATTEMPT = "export_last_attempt"
+        private const val KEY_EXPORT_LAST_STATUS = "export_last_status"
+        private const val KEY_EXPORT_WAITING = "export_waiting"
+        private const val KEY_EXPORT_FAILED = "export_failed"
+        private const val KEY_EXPORT_PERMISSION = "export_permission"
     }
 
     fun getDeviceId(): String {
@@ -76,5 +82,38 @@ class PreferencesRepository(context: Context) {
 
     fun clearRemoteProgress() {
         sharedPreferences.edit().remove(KEY_REMOTE_PROGRESS).commit()
+    }
+
+    /** Opt-in outbound meal export switch; OFF by default (no network call, no Health Connect write). */
+    fun isExportEnabled(): Boolean = sharedPreferences.getBoolean(KEY_EXPORT_ENABLED, false)
+
+    fun setExportEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean(KEY_EXPORT_ENABLED, enabled).apply()
+    }
+
+    /** Last export pass summary (counts/status only, never food names). */
+    fun setExportStatus(attemptAt: Long, status: String, waiting: Int, failed: Int, permission: String) {
+        sharedPreferences.edit()
+            .putLong(KEY_EXPORT_LAST_ATTEMPT, attemptAt)
+            .putString(KEY_EXPORT_LAST_STATUS, status)
+            .putInt(KEY_EXPORT_WAITING, waiting)
+            .putInt(KEY_EXPORT_FAILED, failed)
+            .putString(KEY_EXPORT_PERMISSION, permission)
+            .apply()
+    }
+
+    fun getExportLastAttempt(): Long = sharedPreferences.getLong(KEY_EXPORT_LAST_ATTEMPT, 0L)
+    fun getExportLastStatus(): String = sharedPreferences.getString(KEY_EXPORT_LAST_STATUS, null) ?: ""
+    fun getExportWaiting(): Int = sharedPreferences.getInt(KEY_EXPORT_WAITING, 0)
+    fun getExportFailed(): Int = sharedPreferences.getInt(KEY_EXPORT_FAILED, 0)
+    fun getExportPermission(): String = sharedPreferences.getString(KEY_EXPORT_PERMISSION, null) ?: "unknown"
+
+    /** One-line UI export status: never includes food names or record contents. */
+    fun exportStatusLine(): String {
+        if (!isExportEnabled()) return "Export to Health Connect: off"
+        val last = getExportLastAttempt().takeIf { it > 0 }?.let { java.time.Instant.ofEpochMilli(it).toString() } ?: "Never"
+        val status = getExportLastStatus().ifBlank { "not run" }
+        return "Export: $status · last attempt: $last · waiting: ${getExportWaiting()} · " +
+            "failed: ${getExportFailed()} · permission: ${getExportPermission()}"
     }
 }

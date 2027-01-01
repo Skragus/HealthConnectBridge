@@ -72,6 +72,8 @@ class HealthConnectRepository(private val context: Context) {
 
     suspend fun getPermissions(): Set<String> {
         val permissions = recordTypes.map { HealthPermission.getReadPermission(it) }.toMutableSet()
+        // Opt-in meal export writes NutritionRecord; refusing it leaves inbound sync working.
+        permissions.add(HealthPermission.getWritePermission(NutritionRecord::class))
         permissions.add(HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY)
         if (Build.VERSION.SDK_INT >= 34) {
             permissions.add("android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND")
