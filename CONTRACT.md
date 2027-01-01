@@ -236,7 +236,7 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 
 ## 6. Remote-triggered sync control
 
-**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range; a window with any failing unit (`SyncReport.FAILURE_STATES`: failed, partial, permission_denied, history_limited, unavailable, disabled) stays unfinished in persisted progress and is re-read on resume instead of being skipped. A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit.
+**C11. Remote sync requests report capabilities and honor dated, typed, full-read and resumable ranges.** The 15-minute outbound poll reports `capabilities=date_range,record_types,full_read`; Kernel never claims a request needing a capability the bridge did not report. A dated request applies its inclusive `start_date`/`end_date` (capped at UTC today, at most 3,660 days), restricts reads to the requested Health Connect record types (skipping `StepsAggregate` unless `StepsRecord` is requested) and, with `full`, resends all records even when the stored window checksum matches. Completed date windows are persisted so a re-claimed (`claim_attempt > 1`, `resumed: true`) request continues from the first unfinished window instead of restarting the range; a window with any failing unit (`SyncReport.FAILURE_STATES`: failed, partial, permission_denied, history_limited, unavailable, disabled) stays unfinished in persisted progress and is re-read on resume instead of being skipped. Progress is persisted after each completed window and after each record-type checkpoint with a last-progress timestamp (`updated_at`) and a bounded completed/in-progress summary (`checkpoints`: completed types, last active type, last-active timestamp, acknowledged count; at most 16 checkpoints, 64 types each, 80-char type names, 200 windows, 256 receipts, 32 KiB JSON) that never stores Health Connect record contents. Every dated remote request checkpoints each requested record type (and `StepsAggregate` when steps are requested) as it completes, so a resumed or re-claimed request continues at the next unfinished type of the first unfinished window instead of restarting window 1; a type is checkpointed only when the report has no blocking reason and every unit of it is `complete` or `unchanged`, and a crash between the last checkpoint and window completion finishes the window without re-reading. A full read additionally plans smaller windows (7 days, widened so the plan never exceeds the 200-window ack bound). A dated result ack names the range actually read with `read_start_date`/`read_end_date` and a non-empty ascending non-overlapping `windows: [{start_date, end_date, count}]` list; its `blocking_reason` is bounded to the Kernel 200-char limit (a `failed_types=Type:count,...` list is cut at a comma boundary) and names the last active window/type as `;last=Type@start..end`, and the canonical ack body is trimmed (receipts, then units, then windows) to stay within the Kernel 16384-byte result limit while a succeeded dated ack keeps a non-empty window list and at least one receipt. Configured-lookback requests, the six-hour sync and the manual button keep their existing shape and behaviour. Progress is cleared only when the pending ack is accepted (`Retry` and `409 claim_conflict` keep it) and only by the ack of that open request; persisted receipts are capped at the 256-receipt ack limit. Kernel's result ack is terminal and idempotent and has no non-terminal progress field, so mid-run progress is visible through request status only when the request reaches a terminal partial/failed/succeeded ack (completed `windows`, `read_start_date`/`read_end_date`, `blocking_reason`); the persisted progress is the client-side resume state.
 *Evidence:* `RemoteSyncTest.pollUrlReportsDatedTypesAndFullCapabilities`,
 `RemoteSyncTest.parsesDatedRequestAndForwardsEveryFieldIntoWorkerInput`,
 `RemoteSyncTest.configuredLookbackRequestKeepsDefaultsAndFullConfiguredTypes`,
@@ -249,6 +249,17 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 `RemoteSyncTest.retryableBlockingDefersRemoteAck`,
 `RemoteSyncTest.remoteDatesCapAtUtcTodayAndEnforceRangeBound`,
 `RemoteSyncTest.unsupportedRequestedTypesProduceClearBlockingReason`,
+`RemoteSyncTest.progressPersistsLastProgressTimestampAndInProgressCheckpoint`,
+`RemoteSyncTest.resumedClaimContinuesFromPerTypeCheckpointInsteadOfRestartingWindow`,
+`RemoteSyncTest.fullReadPlansSmallerWindowsWithinWorkerLimitAndAckWindowBound`,
+`RemoteSyncTest.cancelledWorkerAckNamesLastActiveWindowAndTypeAndCompletedWindows`,
+`RemoteSyncTest.ackBlockingReasonAndBodyStayWithinKernelBounds`,
+`RemoteSyncTest.progressBoundsCheckpointsTypesAndReceiptsAndParsesLegacyJson`,
+`RemoteSyncTest.lastActiveOrdersByInstantNotTimestampText`,
+`RemoteSyncTest.crashBetweenLastCheckpointAndWindowCompletionFinishesWindowWithoutRereading`,
+`RemoteSyncTest.perTypeStopStateStaysUnfinishedAndResumesThatType`,
+`RemoteSyncTest.blockedMultiUnitReportDoesNotCheckpointTypeOrCompleteWindow`,
+`RemoteSyncTest.wholeWindowReportWithoutAcknowledgedUnitsStaysUnfinished`,
 `RemoteSyncDispatchTest.reportRemoteClearsProgressOnlyWhenAckAccepted`,
 `RemoteSyncDispatchTest.acceptedAckForDifferentRequestKeepsOpenProgress`,
 `RemoteSyncDispatchTest.staleTokenReclaimReusesPersistedWindowsWithoutRestartingAtWindowOne`,
@@ -256,6 +267,12 @@ run `sh scripts/check.sh` and report the pass count in the PR/ticket evidence.
 `RemoteSyncDispatchTest.datedRemoteRequestThroughWorkerUsesOrchestratorAndDatedAck`,
 `RemoteSyncDispatchTest.configuredLookbackRequestThroughWorkerUsesLegacyLoopAndLegacyAck`,
 `RemoteSyncDispatchTest.workerStartFlushAcceptsAckPersistedByRetry`,
+`RemoteSyncDispatchTest.workerCancellationWithProgressPersistsPartialAckNamingLastActiveAndWindows`,
+`RemoteSyncDispatchTest.resumedWorkerContinuesFromCheckpointAfterCancellation`,
+`RemoteSyncDispatchTest.perTypeCheckpointKeepsRawRecordAndIngestContractsUnchanged`,
+`RemoteSyncDispatchTest.fullReadDatedRequestThroughRunnerPlansSevenDayWindows`,
+`RemoteSyncDispatchTest.multiUnitTypeWithAcceptedThenPendingUnitIsNotCheckpointedOrCompleted`,
+`RemoteSyncDispatchTest.datedStepsRequestCheckpointsStepsAndAggregateItemsAndCompletesWindow`,
 `ScheduleMigrationTest.remoteSyncRefreshesClaimTokenAndDeduplicatesIdenticalClaims`,
 `Hc2EngineTest.fullReadSkipsChecksumAndSendsAllRecords`,
 `Hc2EngineTest.restrictedTypesOnlyReadRequestedRecordTypesAndSkipAggregates`,
@@ -276,8 +293,12 @@ failing types with their failing-unit counts (`failed_types=Type:count,...`),
 so Kernel does not re-claim the request forever. The worker catches Throwable
 (rethrowing `CancellationException`) so an Error produces a terminal failure
 ack (`worker_error:<SimpleName>`) and a failure result instead of a silent
-process death or retry loop, and a cancelled worker persists a durable terminal
-ack (`worker_cancelled`) that the next worker start flushes.
+process death or retry loop, and a cancelled or timed-out worker (WorkManager's
+~10-minute limit) persists a durable terminal ack (`worker_cancelled`) that the
+next worker start flushes. That ack is bounded, names the last active
+window/type (`worker_cancelled;last=Type@start..end`) and carries the completed
+windows, read range and receipts persisted so far (status `partial` when any
+receipt exists, `failed` otherwise) — never record contents.
 *Evidence:* `Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`,
 `Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
 `Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
@@ -285,6 +306,8 @@ ack (`worker_cancelled`) that the next worker start flushes.
 `RemoteSyncTest.datedWindowWithStopStateFailureStaysUnfinishedAndResumedClaimDoesNotSucceed`,
 `RemoteSyncDispatchTest.datedRequestWithUnreadableTypeAcksTerminalFailureNamingType`,
 `RemoteSyncDispatchTest.workerCancellationPersistsTerminalRemoteAck`,
+`RemoteSyncDispatchTest.workerCancellationWithProgressPersistsPartialAckNamingLastActiveAndWindows`,
+`RemoteSyncDispatchTest.resumedWorkerContinuesFromCheckpointAfterCancellation`,
 `RemoteSyncDispatchTest.workerErrorPersistsTerminalRemoteAckWithoutRetryLoop`.
 
 ## 7. Outbound nutrition export

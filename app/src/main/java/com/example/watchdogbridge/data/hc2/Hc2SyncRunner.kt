@@ -44,6 +44,8 @@ class Hc2SyncRunner(
         val windows: List<AckWindow>,
         val complete: Boolean,
         val receipts: List<String>,
+        /** Last active window/type checkpoint, named in the ack's blocking_reason. */
+        val checkpoint: WindowCheckpoint? = null,
     )
 
     data class RemoteAckPayload(val status: String, val blockingReason: String?, val bodyJson: String)
@@ -59,26 +61,7 @@ class Hc2SyncRunner(
                 val now = Instant.now()
                 return SyncReport(now, now, emptyList(), emptyMap(), false, "not_configured", emptyList())
             }
-            if (reports.size == 1) return reports.first()
-            val units = reports.flatMap { it.units }
-            val counts = sortedMapOf<String, Int>()
-            for (report in reports) {
-                for ((key, value) in report.counts) {
-                    if (key == "units") continue
-                    counts[key] = (counts[key] ?: 0) + value
-                }
-            }
-            counts["units"] = units.size
-            val blocking = reports.firstNotNullOfOrNull { it.blockingReason }
-            return SyncReport(
-                startedAt = reports.minOf { it.startedAt },
-                completedAt = reports.maxOf { it.completedAt },
-                units = units,
-                counts = counts,
-                authRejected = reports.any { it.authRejected },
-                blockingReason = blocking,
-                receipts = reports.flatMap { it.receipts }.distinct(),
-            )
+            return mergeSyncReports(reports)
         }
     }
 
@@ -112,9 +95,38 @@ class Hc2SyncRunner(
         }
 
         /**
+         * Bound a blocking reason to [maxLength] (at most the Kernel 200-char limit,
+         * stripped). A `failed_types=Type:count,...` list is cut at a comma boundary
+         * so every surviving entry stays well formed.
+         */
+        fun boundBlockingReason(reason: String, maxLength: Int = Hc2Json.MAX_BLOCKING_REASON): String {
+            val limit = maxLength.coerceIn(1, Hc2Json.MAX_BLOCKING_REASON)
+            val trimmed = reason.trim()
+            if (trimmed.length <= limit) return trimmed
+            val cut = trimmed.take(limit)
+            val comma = cut.lastIndexOf(',')
+            val base = if (comma > 0) cut.substring(0, comma) else cut
+            return base.trimEnd(',', ':', ';', ' ').ifEmpty { cut.trimEnd(',', ':', ';', ' ') }
+        }
+
+        /** Append a bounded `;last=Type@start..end` label naming the last active window/type. */
+        fun withCheckpoint(reason: String, checkpoint: WindowCheckpoint?): String {
+            val label = checkpoint?.label()?.takeIf { it.isNotEmpty() } ?: return reason
+            val room = Hc2Json.MAX_BLOCKING_REASON - reason.length - ";last=".length
+            if (room <= 0) return reason
+            val suffix = label.take(room).trimEnd(',', ':', ';', '@', '.')
+            if (suffix.isEmpty()) return reason
+            return "$reason;last=$suffix"
+        }
+
+        /**
          * Build the exact remote result ack payload. A configured-lookback request
          * ([range] null) keeps the legacy overallStatus() outcome with no dated
          * fields; only an actually dated request carries read range and windows.
+         * `blocking_reason` is bounded to the Kernel limit and, for a dated
+         * request, names the last active window/type; the canonical body is
+         * trimmed (receipts, then units, then windows) to stay inside the Kernel
+         * 16384-byte result limit.
          */
         fun buildRemoteAck(
             device: String,
@@ -130,21 +142,34 @@ class Hc2SyncRunner(
                 blocking = if (status == "succeeded") {
                     null
                 } else {
-                    merged.blockingReason ?: failedTypes ?: when {
-                        merged.authRejected -> "authorization_rejected"
-                        (merged.counts["failed"] ?: 0) + (merged.counts["partial"] ?: 0) > 0 -> "units_failed"
-                        else -> "sync_incomplete"
-                    }
+                    boundBlockingReason(
+                        merged.blockingReason ?: failedTypes ?: when {
+                            merged.authRejected -> "authorization_rejected"
+                            (merged.counts["failed"] ?: 0) + (merged.counts["partial"] ?: 0) > 0 -> "units_failed"
+                            else -> "sync_incomplete"
+                        }
+                    )
                 }
             } else {
                 val allReceipts = (range.receipts + merged.receipts).distinct()
-                blocking = when {
+                val reason = when {
                     merged.authRejected -> "authorization_rejected"
                     merged.blockingReason != null -> merged.blockingReason
                     failedTypes != null -> failedTypes
                     !range.complete -> "sync_incomplete"
                     allReceipts.isEmpty() -> "no_receipts"
                     else -> null
+                }
+                blocking = reason?.let {
+                    // Reserve room for the `;last=Type@start..end` suffix so a long
+                    // failed_types list never crowds out the last active window/type.
+                    val label = range.checkpoint?.label()?.takeIf { it.isNotEmpty() }
+                    val budget = if (label != null) {
+                        Hc2Json.MAX_BLOCKING_REASON - ";last=".length - label.length
+                    } else {
+                        Hc2Json.MAX_BLOCKING_REASON
+                    }
+                    withCheckpoint(boundBlockingReason(it, budget), range.checkpoint)
                 }
                 status = when {
                     blocking == null -> "succeeded"
@@ -154,23 +179,44 @@ class Hc2SyncRunner(
             }
             val unchanged = merged.unchangedOnly() ||
                 ((merged.counts["unchanged"] ?: 0) > 0 && (merged.counts["complete"] ?: 0) == 0)
-            val outcomeReceipts = if (range == null) null else (range.receipts + merged.receipts).distinct()
-            val outcome = Hc2Json.outcome(
-                report = merged,
-                unchanged = unchanged,
-                blockingReason = blocking,
-                readStartDate = range?.readStartDate,
-                readEndDate = range?.readEndDate,
-                windows = range?.windows,
-                receiptsOverride = outcomeReceipts,
-            )
-            val body = JsonObject().apply {
-                addProperty("device", device)
-                addProperty("claim_token", claimToken)
-                addProperty("status", status)
-                add("outcome", outcome)
+            val outcomeReceipts = (if (range == null) merged.receipts else range.receipts + merged.receipts).distinct()
+            val allWindows = range?.windows.orEmpty().take(Hc2Json.MAX_WINDOWS)
+            var receiptCap = outcomeReceipts.size
+            var maxUnits = Hc2Json.MAX_ACK_UNITS
+            var windows = allWindows
+            fun body(): String {
+                val outcome = Hc2Json.outcome(
+                    report = merged,
+                    unchanged = unchanged,
+                    blockingReason = blocking,
+                    maxUnits = maxUnits,
+                    readStartDate = range?.readStartDate,
+                    readEndDate = range?.readEndDate,
+                    windows = windows,
+                    receiptsOverride = outcomeReceipts.take(receiptCap),
+                )
+                return CanonicalJson.canonical(JsonObject().apply {
+                    addProperty("device", device)
+                    addProperty("claim_token", claimToken)
+                    addProperty("status", status)
+                    add("outcome", outcome)
+                })
             }
-            return RemoteAckPayload(status, blocking, CanonicalJson.canonical(body))
+            var bodyJson = body()
+            var guard = 0
+            while (bodyJson.length > Hc2Json.MAX_ACK_BODY_BYTES && guard++ < 24) {
+                when {
+                    receiptCap > 1 -> receiptCap = maxOf(1, receiptCap / 2)
+                    maxUnits > 0 -> maxUnits /= 2
+                    windows.size > 1 -> windows = windows.take(windows.size / 2)
+                    // A succeeded dated ack must keep a non-empty window list; other
+                    // statuses may drop the last window if the body is still too large.
+                    windows.size == 1 && status != "succeeded" -> windows = emptyList()
+                    else -> break
+                }
+                bodyJson = body()
+            }
+            return RemoteAckPayload(status, blocking, bodyJson)
         }
     }
 
@@ -225,8 +271,13 @@ class Hc2SyncRunner(
         val includeAggregates = "StepsRecord" in types
 
         if (remoteRequestId != null && datedRemote) {
-            val orchestrator = RemoteRangeOrchestrator(progressStore)
-            val outcome = orchestrator.run(remoteRequestId, startDate, endDate, resumed) { dayWindow ->
+            // Full reads use smaller windows and every record type is checkpointed
+            // as it completes, so a worker cancelled inside a dense window resumes
+            // at the next unfinished type instead of restarting window 1.
+            val windowDays = RemoteRangeOrchestrator.windowDaysFor(startDate, endDate, fullRead)
+            val orchestrator = RemoteRangeOrchestrator(progressStore, windowDays)
+            val items = types + if (includeAggregates) listOf(AGGREGATE_TYPE) else emptyList()
+            val outcome = orchestrator.run(remoteRequestId, startDate, endDate, resumed, items) { dayWindow, item ->
                 val chunkDates = generateSequence(dayWindow.start) { it.plusDays(1) }
                     .takeWhile { it <= dayWindow.end }
                     .toList()
@@ -234,14 +285,15 @@ class Hc2SyncRunner(
                     dayWindow.start.atStartOfDay(zone).toInstant(),
                     dayWindow.end.plusDays(1).atStartOfDay(zone).toInstant(),
                 )
-                val days = if (includeAggregates) {
+                val days = if (item == "StepsRecord" || item == AGGREGATE_TYPE) {
                     chunkDates.map {
                         Window(it.atStartOfDay(zone).toInstant(), it.plusDays(1).atStartOfDay(zone).toInstant())
                     }
                 } else {
                     emptyList()
                 }
-                engine.sync(window, types, days, fullRead)
+                val callTypes = if (item == AGGREGATE_TYPE) emptyList() else listOf(item)
+                engine.sync(window, callTypes, days, fullRead)
             }
             var reports = outcome.reports
             if (reports.isEmpty() && outcome.complete && outcome.windows.isNotEmpty()) {
@@ -272,6 +324,7 @@ class Hc2SyncRunner(
                     windows = outcome.windows,
                     complete = outcome.complete,
                     receipts = outcome.receipts,
+                    checkpoint = outcome.lastActive,
                 ),
             )
         }
@@ -300,6 +353,61 @@ class Hc2SyncRunner(
             if (report.authRejected) break
         }
         return RunResult(reports, needsRetry, reports.any { it.authRejected })
+    }
+
+    /**
+     * Persist (and optionally send) a bounded terminal ack for a dated remote
+     * request that is cancelled, times out or stops before completing. The ack
+     * names the blocking reason and the last active window/type and carries the
+     * completed windows/receipts persisted so far — never record contents.
+     */
+    suspend fun terminalAck(
+        requestId: String,
+        claimToken: String,
+        reason: String,
+        datedRemote: Boolean,
+        start: LocalDate,
+        end: LocalDate,
+        flush: Boolean,
+    ) {
+        val progress = try {
+            progressStore.load()
+        } catch (_: Throwable) {
+            RemoteProgress(null)
+        }
+        val sameRequest = progress.requestId == requestId
+        val windows = if (sameRequest) progress.windows else emptyList()
+        val receipts = if (sameRequest) progress.receipts else emptyList()
+        val checkpoint = if (sameRequest) progress.lastActive() else null
+        val at = Instant.now()
+        val report = SyncReport(
+            startedAt = at,
+            completedAt = at,
+            units = emptyList(),
+            counts = sortedMapOf("units" to 0, "failed" to 0),
+            authRejected = false,
+            blockingReason = reason,
+            receipts = emptyList(),
+        )
+        val range = if (datedRemote) {
+            RemoteRangeOutcome(
+                requestedStartDate = start.toString(),
+                requestedEndDate = end.toString(),
+                readStartDate = windows.minOfOrNull { it.startDate },
+                readEndDate = windows.maxOfOrNull { it.endDate },
+                windows = windows,
+                complete = false,
+                receipts = receipts,
+                checkpoint = checkpoint,
+            )
+        } else {
+            null
+        }
+        if (flush) {
+            reportRemote(requestId, claimToken, report, range)
+        } else {
+            persistRemoteAck(requestId, claimToken, report, range)
+        }
     }
 
     /**

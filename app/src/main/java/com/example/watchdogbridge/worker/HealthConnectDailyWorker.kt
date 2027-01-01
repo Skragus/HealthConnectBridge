@@ -9,7 +9,6 @@ import com.example.watchdogbridge.data.SyncStatus
 import com.example.watchdogbridge.data.comparison.NutritionComparisonRunner
 import com.example.watchdogbridge.data.export.NutritionExportRunner
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
-import com.example.watchdogbridge.data.hc2.SyncReport
 import com.example.watchdogbridge.data.hc2.resolveRequestedTypes
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.network.RemoteDateRange
@@ -19,7 +18,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -162,7 +160,8 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             return inboundResult
         } catch (cancelled: CancellationException) {
             // WorkManager cancelled the coroutine (e.g. 10-minute limit): persist a
-            // durable terminal ack so the claimed request is not left silently
+            // durable terminal ack naming the last active window/type and the
+            // completed windows so the claimed request is not left silently
             // unacked and re-claimed forever; the next worker start flushes it.
             val active = runner ?: try {
                 hc2RunnerFactory(applicationContext, prefs, database)
@@ -172,7 +171,7 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             if (active != null) {
                 withContext(NonCancellable) {
                     try {
-                        persistTerminalAck(
+                        terminalAck(
                             active, remote, datedRemote, start, end,
                             reason = "worker_cancelled", flush = false,
                         )
@@ -188,7 +187,7 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             Log.w("Hc2Sync", "hc/2 sync failed error_type=${error.javaClass.simpleName}")
             try {
                 val active = runner ?: hc2RunnerFactory(applicationContext, prefs, database)
-                persistTerminalAck(
+                terminalAck(
                     active, remote, datedRemote, start, end,
                     reason = "worker_error:${error.javaClass.simpleName}", flush = true,
                 )
@@ -261,7 +260,7 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         )
     }
 
-    private suspend fun persistTerminalAck(
+    private suspend fun terminalAck(
         runner: Hc2SyncRunner,
         remote: RemoteSyncInput,
         datedRemote: Boolean,
@@ -272,33 +271,14 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
     ) {
         val requestId = remote.requestId ?: return
         val claimToken = remote.claimToken ?: return
-        val at = Instant.now()
-        val report = SyncReport(
-            startedAt = at,
-            completedAt = at,
-            units = emptyList(),
-            counts = sortedMapOf("units" to 0, "failed" to 0),
-            authRejected = false,
-            blockingReason = reason,
-            receipts = emptyList(),
+        runner.terminalAck(
+            requestId = requestId,
+            claimToken = claimToken,
+            reason = reason,
+            datedRemote = datedRemote,
+            start = start,
+            end = end,
+            flush = flush,
         )
-        val range = if (datedRemote) {
-            Hc2SyncRunner.RemoteRangeOutcome(
-                requestedStartDate = start.toString(),
-                requestedEndDate = end.toString(),
-                readStartDate = null,
-                readEndDate = null,
-                windows = emptyList(),
-                complete = false,
-                receipts = emptyList(),
-            )
-        } else {
-            null
-        }
-        if (flush) {
-            runner.reportRemote(requestId, claimToken, report, range)
-        } else {
-            runner.persistRemoteAck(requestId, claimToken, report, range)
-        }
     }
 }
