@@ -181,7 +181,11 @@ class NutritionExportRunner(
 
         return finish(
             status = stopReason ?: "ok",
-            permission = if (stopReason == "permission_denied_http") "missing" else "granted",
+            permission = if (stopReason == "permission_denied_http" || stopReason == "permission_missing") {
+                "missing"
+            } else {
+                "granted"
+            },
             fetched = fetched,
             written = written,
             deleted = deleted,
@@ -271,7 +275,7 @@ class NutritionExportRunner(
             }
             is ExportWriteOutcome.Rejected -> reject(row, attempts, stamp, outcome.error)
             is ExportWriteOutcome.Retry -> saveRetry(row, attempts, stamp, outcome.error, null)
-            is ExportWriteOutcome.RateLimited -> saveRetry(row, attempts, stamp, outcome.error, "rate_limited")
+            is ExportWriteOutcome.RateLimited -> saveRateLimited(row, stamp, outcome.error)
             ExportWriteOutcome.PermissionMissing -> RowOutcome(RowResult.STOP, "permission_missing")
         }
     }
@@ -292,7 +296,7 @@ class NutritionExportRunner(
             }
             is ExportDeleteOutcome.Rejected -> reject(row, attempts, stamp, outcome.error)
             is ExportDeleteOutcome.Retry -> saveRetry(row, attempts, stamp, outcome.error, null)
-            is ExportDeleteOutcome.RateLimited -> saveRetry(row, attempts, stamp, outcome.error, "rate_limited")
+            is ExportDeleteOutcome.RateLimited -> saveRateLimited(row, stamp, outcome.error)
             ExportDeleteOutcome.PermissionMissing -> RowOutcome(RowResult.STOP, "permission_missing")
         }
     }
@@ -308,6 +312,20 @@ class NutritionExportRunner(
         )
         store.saveOutcome(updated, null)
         return RowOutcome(RowResult.REJECTED)
+    }
+
+    /** Provider rate limit: stop the pass, keep place, never consume bounded transient attempts. */
+    private suspend fun saveRateLimited(row: Hc2ExportQueueRow, stamp: Long, error: String): RowOutcome {
+        val safe = HttpExportTransport.sanitizeError(error) ?: "provider_rate_limited"
+        val updated = row.copy(
+            state = "retry",
+            lastError = safe,
+            attempts = row.attempts,
+            receiptPending = true,
+            updatedAt = stamp,
+        )
+        store.saveOutcome(updated, null)
+        return RowOutcome(RowResult.RETRY, "rate_limited")
     }
 
     private suspend fun saveRetry(

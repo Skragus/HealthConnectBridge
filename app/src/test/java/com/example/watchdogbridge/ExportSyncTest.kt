@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -181,6 +182,9 @@ class ExportSyncTest {
         private var nextId = 0
         var writeScript: suspend (ExportRecordSpec, Long) -> ExportWriteOutcome? = { _, _ -> null }
         var deleteScript: suspend (String) -> ExportDeleteOutcome = { ExportDeleteOutcome.Deleted }
+        // Mirrors HealthConnectExportBackend: raw provider failure goes through ExportErrorClassifier.
+        var throwOnWrite: Exception? = null
+        var throwOnDelete: Exception? = null
 
         override suspend fun hasWritePermission(): Boolean {
             permissionCalls++
@@ -190,6 +194,7 @@ class ExportSyncTest {
         override suspend fun write(spec: ExportRecordSpec, version: Long): ExportWriteOutcome {
             writeCalls.add(spec to version)
             events.add("write:${spec.clientRecordId}:$version")
+            throwOnWrite?.let { return ExportErrorClassifier.writeFailure(it) }
             writeScript(spec, version)?.let { return it }
             val existing = recordsByClient[spec.clientRecordId]
             return if (existing != null) {
@@ -209,6 +214,7 @@ class ExportSyncTest {
         override suspend fun delete(clientRecordId: String): ExportDeleteOutcome {
             deleteCalls.add(clientRecordId)
             events.add("delete:$clientRecordId")
+            throwOnDelete?.let { return ExportErrorClassifier.deleteFailure(it) }
             return deleteScript(clientRecordId)
         }
     }
@@ -837,10 +843,105 @@ class ExportSyncTest {
         assertTrue(rejected is ExportWriteOutcome.Rejected)
         assertEquals("provider_rejected:IllegalArgumentException", (rejected as ExportWriteOutcome.Rejected).error)
         assertFalse(rejected.error.contains("Synthetic"))
+        val transient = ExportErrorClassifier.writeFailure(IllegalStateException("Data sync is in progress"))
+        assertEquals("provider_transient:IllegalStateException", (transient as ExportWriteOutcome.Retry).error)
+        assertFalse(transient.error.contains("Data sync"))
+        val unknown = ExportErrorClassifier.writeFailure(RuntimeException("Synthetic Oat Bowl unknown"))
+        assertEquals("provider_transient:RuntimeException", (unknown as ExportWriteOutcome.Retry).error)
+        assertFalse(unknown.error.contains("Synthetic"))
         assertTrue(ExportErrorClassifier.deleteFailure(SecurityException("x")) is ExportDeleteOutcome.PermissionMissing)
         assertTrue(ExportErrorClassifier.deleteFailure(IllegalStateException("too many requests")) is ExportDeleteOutcome.RateLimited)
+        assertTrue(ExportErrorClassifier.deleteFailure(IllegalStateException("Data sync is in progress")) is ExportDeleteOutcome.Retry)
         assertTrue(ExportErrorClassifier.deleteFailure(IOException("x")) is ExportDeleteOutcome.Retry)
         assertTrue(ExportErrorClassifier.deleteFailure(IllegalArgumentException("x")) is ExportDeleteOutcome.Rejected)
+    }
+
+    @Test
+    fun transientProviderErrorsAreRetryReceiptsNotRejectedAndKeepTheRow() = runBlocking {
+        for (error in listOf(
+            IllegalStateException("Data sync is in progress"),
+            IllegalStateException("internal provider error"),
+            IOException("io failure"),
+        )) {
+            val events = mutableListOf<String>()
+            val store = MemoryStore(events)
+            val transport = FakeTransport(events)
+            val provider = FakeProvider(events)
+            transport.fetchScript = { _, _ -> page(listOf(present("e1", 1))) }
+            provider.throwOnWrite = error
+            val status = runner(store, transport, provider).run()
+            assertEquals("ok", status.status)
+            val receipt = transport.receiptCalls.single().single()
+            assertNotEquals("transient provider error must not be rejected", "rejected", receipt.state)
+            assertEquals("retry", receipt.state)
+            val row = store.queue.getValue("${prefix}e1")
+            assertEquals("retry", row.state)
+            assertEquals(1, row.attempts)
+            assertFalse(row.receiptPending)
+            assertTrue("no exported record on transient failure", store.exported.isEmpty())
+        }
+    }
+
+    @Test
+    fun validationRejectionAndPermissionStopKeepTheirOutcomes() = runBlocking {
+        // IllegalArgumentException is permanent validation rejection.
+        val events = mutableListOf<String>()
+        val store = MemoryStore(events)
+        val transport = FakeTransport(events)
+        val provider = FakeProvider(events)
+        transport.fetchScript = { _, _ -> page(listOf(present("e1", 1))) }
+        provider.throwOnWrite = IllegalArgumentException("synthetic validation")
+        val rejected = runner(store, transport, provider).run()
+        assertEquals("ok", rejected.status)
+        val rejectedReceipt = transport.receiptCalls.single().single()
+        assertEquals("rejected", rejectedReceipt.state)
+        assertEquals("provider_rejected:IllegalArgumentException", rejectedReceipt.error)
+        assertTrue(store.queue.isEmpty())
+
+        // SecurityException stops the pass as a permission-missing status, not granted.
+        val events2 = mutableListOf<String>()
+        val store2 = MemoryStore(events2)
+        val transport2 = FakeTransport(events2)
+        val provider2 = FakeProvider(events2)
+        transport2.fetchScript = { _, _ -> page(listOf(present("e1", 1))) }
+        provider2.throwOnWrite = SecurityException("synthetic")
+        val denied = runner(store2, transport2, provider2).run()
+        assertEquals("permission_missing", denied.status)
+        assertEquals("missing", denied.permission)
+        assertTrue(transport2.receiptCalls.isEmpty())
+        val row = store2.queue.getValue("${prefix}e1")
+        assertEquals("queued", row.state)
+        assertEquals(0, row.attempts)
+    }
+
+    @Test
+    fun consecutiveRateLimitedRunsNeverConsumeAttemptsOrBecomeRejected() = runBlocking {
+        val events = mutableListOf<String>()
+        val store = MemoryStore(events)
+        val transport = FakeTransport(events)
+        val provider = FakeProvider(events)
+        transport.fetchScript = { _, _ -> page(listOf(present("e1", 1))) }
+        provider.writeScript = { _, _ -> ExportWriteOutcome.RateLimited("provider_rate_limited") }
+        val runner = runner(store, transport, provider, maxAttempts = 3)
+        repeat(8) { index ->
+            val status = runner.run()
+            assertEquals("rate_limited", status.status)
+            val row = store.queue.getValue("${prefix}e1")
+            assertEquals("retry", row.state)
+            assertEquals("rate limit must not consume attempts at run $index", 0, row.attempts)
+            assertTrue("no receipt is sent while the provider rate limit stops the pass", transport.receiptCalls.isEmpty())
+            assertTrue(transport.receiptCalls.flatten().none { it.state == "rejected" })
+        }
+        // Once the rate limit clears the same row still exports successfully.
+        provider.writeScript = { _, _ -> null }
+        val cleared = runner.run()
+        assertEquals("ok", cleared.status)
+        val receipts = transport.receiptCalls.flatten()
+        assertTrue(receipts.none { it.state == "rejected" })
+        assertEquals("written", receipts.single().state)
+        assertTrue(store.queue.isEmpty())
+        assertEquals(1, store.exported.size)
+        assertEquals(1, provider.writeCalls.last().second)
     }
 
     @Test

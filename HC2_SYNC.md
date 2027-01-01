@@ -307,8 +307,13 @@ new dependencies, no GPS, no extra scheduled syncs.
   `rejected`, `retry` + `hc_record_id`/error) are persisted before receipts are
   sent in batches of at most 100 and well under 1,000,000 bytes; queue rows are
   removed only after a 200 response (`retry` rows stay for the next run, bounded
-  to 5 attempts before a `rejected` `retry_exhausted` receipt). 401 stops the
-  pass without a retry loop; 403 reports a typed permission-missing status; 429
+  to 5 attempts before a `rejected` `retry_exhausted` receipt). Transient
+  provider failures (`IllegalStateException` such as data sync in progress,
+  `RemoteException`, `IOException` and other unknown provider errors) become
+  `retry`, never `rejected`; only record validation (`IllegalArgumentException`)
+  is a permanent rejection. Provider rate limits stop the pass, keep place and
+  never consume bounded attempts. 401 stops the pass without a retry loop; 403
+  reports a typed permission-missing status; 429
   or provider quota/rate-limit stops and keeps persisted rows/place for the
   next run. A crash at any point resumes from `hc2_export_queue` without
   doubles (Health Connect client id + version dedupe) or gaps.
@@ -325,14 +330,16 @@ new dependencies, no GPS, no extra scheduled syncs.
 - **Room 3 → 4 additive migration.** Adds only `hc2_export_queue` and
   `hc2_exported_record`; every existing hc/2, spool and legacy row survives with
   no destructive fallback.
-- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (108 tests at 4.0.8;
-  78 before, 30 added) covers the export
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (113 tests at 4.0.8;
+  78 before, 35 added) covers the export
   state machine (off/no calls, permission refusal, persist-before-write, exact
   mapping and omitted unknown macros, version replace and identical no-churn,
   delete by client id, all receipt states, receipt failure retention, 401/403,
-  429, provider rate limit, cursor paging and <=100 receipt batches, repeated
-  cursor/page bound, crash-after-persist and crash-between-write-and-outcome
-  resume, bounded retries, own-record inbound skip), own-deletion filtering in
+  429, provider rate limit without attempt consumption, cursor paging and <=100
+  receipt batches, repeated cursor/page bound, transient provider error
+  classification, crash-after-persist and crash-between-write-and-outcome
+  resume, Room-backed retry/rate-limit/resume, bounded retries, own-record
+  inbound skip), own-deletion filtering in
   the hc/2 delete path, worker-level inbound non-interference, Room 3 → 4
   migration keeping existing rows, and contract source guards. The real-meal
   Samsung Health check (add/edit/delete) and granting `WRITE_NUTRITION` on the

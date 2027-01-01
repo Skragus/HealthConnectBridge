@@ -315,6 +315,9 @@ the hc/2 delete upload path.
 `ExportSyncTest.providerRateLimitStopsPassAndKeepsRemainingRowsQueued`,
 `ExportSyncTest.retryAttemptsAreBoundedAndEndRejected`,
 `ExportSyncTest.providerErrorsAreClassifiedAsTypedSafeOutcomesWithoutMessages`,
+`ExportSyncTest.transientProviderErrorsAreRetryReceiptsNotRejectedAndKeepTheRow`,
+`ExportSyncTest.validationRejectionAndPermissionStopKeepTheirOutcomes`,
+`ExportSyncTest.consecutiveRateLimitedRunsNeverConsumeAttemptsOrBecomeRejected`,
 `ExportSyncTest.ownNutritionRecordsAreSkippedOnInboundRead`,
 `Hc2EngineTest.ownExportedNutritionDeletionIsFilteredFromHc2DeleteUpload`,
 `Hc2EngineTest.ownOnlyNutritionDeletionsAdvanceCursorWithoutUploadingDeletes`,
@@ -323,6 +326,8 @@ the hc/2 delete upload path.
 `ExportWorkerTest.exportFailureNeverFailsInboundSyncOrRemoteAck`,
 `ExportWorkerTest.refusedWriteNutritionPermissionLeavesInboundSyncAndAckWorking`,
 `ExportWorkerTest.exportRunsAfterInboundWritesAndReceiptsAndStatusHasNoFoodNames`,
+`ExportWorkerTest.remoteAndIllegalStateProviderFailuresStayRetryInRoomWithoutRejectedReceipt`,
+`ExportWorkerTest.roomBackedExportResumesAfterCrashRateLimitAndTransientRetryThenWrites`,
 `Hc2MigrationTest.upgradesV3ToV4AdditivelyKeepingHc2ExportAndLegacyRows`,
 `ContractInvariantsTest.exportOutboundIsOptInHeaderBoundAndEchoSafe`.
 

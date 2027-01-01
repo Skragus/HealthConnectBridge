@@ -2,12 +2,14 @@ package com.example.watchdogbridge
 
 import android.app.Application
 import android.content.Context
+import android.os.RemoteException
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.export.ExportDeleteOutcome
+import com.example.watchdogbridge.data.export.ExportErrorClassifier
 import com.example.watchdogbridge.data.export.ExportPendingItem
 import com.example.watchdogbridge.data.export.ExportPendingPage
 import com.example.watchdogbridge.data.export.ExportProvider
@@ -35,6 +37,7 @@ import com.example.watchdogbridge.worker.WorkerUtil
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -106,10 +109,17 @@ class ExportWorkerTest {
     private class FakeExportProvider(private val events: MutableList<String>) : ExportProvider {
         var permission = true
         var writes = 0
+        var throwOnWrite: Exception? = null
+        var writeScript: suspend (ExportRecordSpec, Long) -> ExportWriteOutcome? = { _, _ -> null }
         override suspend fun hasWritePermission(): Boolean = permission
         override suspend fun write(spec: ExportRecordSpec, version: Long): ExportWriteOutcome {
             writes++
             events.add("exportWrite:${spec.clientRecordId}")
+            throwOnWrite?.let { error ->
+                if (error is CancellationException) throw error
+                return ExportErrorClassifier.writeFailure(error)
+            }
+            writeScript(spec, version)?.let { return it }
             return ExportWriteOutcome.Written("hc-written-1")
         }
         override suspend fun delete(clientRecordId: String): ExportDeleteOutcome = ExportDeleteOutcome.Deleted
@@ -377,6 +387,123 @@ class ExportWorkerTest {
             assertTrue(line.contains("ok"))
         } finally {
             resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun remoteAndIllegalStateProviderFailuresStayRetryInRoomWithoutRejectedReceipt() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val database = AppDatabase.testInstance(context)
+        try {
+            val events = mutableListOf<String>()
+            val transport = FakeExportTransport(
+                events,
+                PendingFetch.Ok(ExportPendingPage(listOf(exportItem("e1")), null, false)),
+            )
+            val provider = FakeExportProvider(events)
+            val runner = NutritionExportRunner(
+                RoomExportStore(database), transport, provider, now = { 1_000L }, maxAttempts = 3,
+            )
+            val dao = database.exportDao()
+
+            provider.throwOnWrite = RemoteException("synthetic remote provider failure")
+            val remoteStatus = runner.run()
+            assertEquals("ok", remoteStatus.status)
+            assertEquals("retry", transport.receiptCalls.last().single().state)
+            var row = dao.queueRow("contextkernel:e1")
+            assertTrue("row must stay queued/pending after RemoteException", row != null)
+            assertEquals("retry", row!!.state)
+            assertEquals(1, row.attempts)
+            assertFalse(row.receiptPending)
+            assertTrue(dao.writtenRecordForClient("contextkernel:e1") == null)
+            assertTrue(transport.receiptCalls.flatten().none { it.state == "rejected" })
+
+            provider.throwOnWrite = IllegalStateException("Data sync is in progress")
+            val busyStatus = runner.run()
+            assertEquals("ok", busyStatus.status)
+            assertEquals("retry", transport.receiptCalls.last().single().state)
+            assertEquals("provider_transient:IllegalStateException", transport.receiptCalls.last().single().error)
+            row = dao.queueRow("contextkernel:e1")
+            assertTrue(row != null)
+            assertEquals("retry", row!!.state)
+            assertEquals(2, row.attempts)
+            assertTrue("no rejected receipt for transient provider errors", transport.receiptCalls.flatten().none { it.state == "rejected" })
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun roomBackedExportResumesAfterCrashRateLimitAndTransientRetryThenWrites() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val database = AppDatabase.testInstance(context)
+        try {
+            val events = mutableListOf<String>()
+            val transport = FakeExportTransport(
+                events,
+                PendingFetch.Ok(ExportPendingPage(listOf(exportItem("e1")), null, false)),
+            )
+            val provider = FakeExportProvider(events)
+            val store = RoomExportStore(database)
+            val runner = NutritionExportRunner(store, transport, provider, now = { 1_000L }, maxAttempts = 3)
+            val dao = database.exportDao()
+
+            // Run 1: crash after Room persist before the Health Connect write.
+            provider.throwOnWrite = CancellationException("crash before write")
+            var cancelled = false
+            try {
+                runner.run()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue(cancelled)
+            var row = dao.queueRow("contextkernel:e1")
+            assertTrue("pending item persisted in real Room before crash", row != null)
+            assertEquals("queued", row!!.state)
+            assertEquals(0, row.attempts)
+            assertTrue(dao.rowsForReceipt(100).isEmpty())
+
+            // Run 2: transient provider failure -> retry receipt, row retained in Room.
+            provider.throwOnWrite = IllegalStateException("Data sync is in progress")
+            assertEquals("ok", runner.run().status)
+            row = dao.queueRow("contextkernel:e1")
+            assertTrue(row != null)
+            assertEquals("retry", row!!.state)
+            assertEquals(1, row.attempts)
+            assertFalse(row.receiptPending)
+            assertEquals("retry", transport.receiptCalls.last().single().state)
+            assertEquals(1, dao.waitingCount())
+            assertEquals(1, dao.failedCount())
+
+            // Runs 3..5: provider rate limits stop the pass and never consume attempts.
+            provider.throwOnWrite = null
+            provider.writeScript = { _, _ -> ExportWriteOutcome.RateLimited("provider_rate_limited") }
+            repeat(3) {
+                val status = runner.run()
+                assertEquals("rate_limited", status.status)
+                row = dao.queueRow("contextkernel:e1")
+                assertTrue(row != null)
+                assertEquals("rate_limit must not keep attempts growing", 1, row!!.attempts)
+                assertEquals(1, transport.receiptCalls.size) // no receipt on stopped rate-limit pass
+            }
+            assertTrue(transport.receiptCalls.flatten().none { it.state == "rejected" })
+
+            // Run 6: rate limit cleared -> written outcome, receipt, real Room cleanup + exported index.
+            provider.writeScript = { _, _ -> null }
+            val done = runner.run()
+            assertEquals("ok", done.status)
+            assertTrue("written receipt accepted removes the Room queue row", dao.queueRow("contextkernel:e1") == null)
+            val exported = dao.writtenRecordForClient("contextkernel:e1")
+            assertEquals("hc-written-1", exported?.hcRecordId)
+            assertEquals(1L, exported?.version)
+            assertEquals(setOf("hc-written-1"), store.ownedRecordIds(listOf("hc-written-1", "other")))
+            assertEquals(0, dao.waitingCount())
+            assertEquals(0, dao.failedCount())
+            val receipts = transport.receiptCalls.flatten()
+            assertEquals(listOf("retry", "written"), receipts.map { it.state })
+            assertTrue(receipts.none { it.state == "rejected" })
+        } finally {
             database.close()
         }
     }

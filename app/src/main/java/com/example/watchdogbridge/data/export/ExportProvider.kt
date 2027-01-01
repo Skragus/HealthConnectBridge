@@ -1,6 +1,7 @@
 package com.example.watchdogbridge.data.export
 
 import android.content.Context
+import android.os.RemoteException
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.records.MealType
 import androidx.health.connect.client.records.NutritionRecord
@@ -70,19 +71,30 @@ object ExportErrorClassifier {
         return message.contains("quota") || message.contains("too many") || message.contains("rate limit")
     }
 
-    /** Safe typed errors only: class/status tags, never record contents or names. */
+    /**
+     * Safe typed errors only: class/status tags, never record contents or names.
+     * IllegalArgumentException is record validation (permanent); connect-client
+     * reports transient provider failures as IllegalStateException (data sync in
+     * progress / internal / unknown), RemoteException (remote) or IOException.
+     */
     fun writeFailure(error: Exception): ExportWriteOutcome = when {
         error is SecurityException -> ExportWriteOutcome.PermissionMissing
         isRateLimit(error) -> ExportWriteOutcome.RateLimited("provider_rate_limited")
+        error is IllegalArgumentException -> ExportWriteOutcome.Rejected("provider_rejected:IllegalArgumentException")
         error is IOException -> ExportWriteOutcome.Retry("provider_network")
-        else -> ExportWriteOutcome.Rejected("provider_rejected:${error.javaClass.simpleName}")
+        error is RemoteException -> ExportWriteOutcome.Retry("provider_transient:RemoteException")
+        error is IllegalStateException -> ExportWriteOutcome.Retry("provider_transient:IllegalStateException")
+        else -> ExportWriteOutcome.Retry("provider_transient:${error.javaClass.simpleName}")
     }
 
     fun deleteFailure(error: Exception): ExportDeleteOutcome = when {
         error is SecurityException -> ExportDeleteOutcome.PermissionMissing
         isRateLimit(error) -> ExportDeleteOutcome.RateLimited("provider_rate_limited")
+        error is IllegalArgumentException -> ExportDeleteOutcome.Rejected("provider_rejected:IllegalArgumentException")
         error is IOException -> ExportDeleteOutcome.Retry("provider_network")
-        else -> ExportDeleteOutcome.Rejected("provider_rejected:${error.javaClass.simpleName}")
+        error is RemoteException -> ExportDeleteOutcome.Retry("provider_transient:RemoteException")
+        error is IllegalStateException -> ExportDeleteOutcome.Retry("provider_transient:IllegalStateException")
+        else -> ExportDeleteOutcome.Retry("provider_transient:${error.javaClass.simpleName}")
     }
 }
 
