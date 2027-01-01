@@ -20,6 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ActivitySpoolBatch::class,
         ActivityWindowStateRow::class,
         ActivityExcludedPackage::class,
+        ActivitySuppressedWindow::class,
         ActivityRuntimeState::class,
     ],
     version = 5,
@@ -115,6 +116,7 @@ abstract class AppDatabase : RoomDatabase() {
                         "`bodyJson` TEXT NOT NULL, `bodyDigest` TEXT NOT NULL, " +
                         "`createdAt` INTEGER NOT NULL, `attempts` INTEGER NOT NULL, " +
                         "`lastError` TEXT, `state` TEXT NOT NULL, `coveredEndMs` INTEGER NOT NULL, " +
+                        "`nextAttemptAt` INTEGER NOT NULL, " +
                         "PRIMARY KEY(`batchId`))"
                 )
                 db.execSQL(
@@ -127,6 +129,11 @@ abstract class AppDatabase : RoomDatabase() {
                     "CREATE TABLE IF NOT EXISTS `activity_excluded_package` (" +
                         "`packageName` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, " +
                         "PRIMARY KEY(`packageName`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `activity_suppressed_window` (" +
+                        "`windowKey` TEXT NOT NULL, `suppressedAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`windowKey`))"
                 )
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS `activity_state` (" +

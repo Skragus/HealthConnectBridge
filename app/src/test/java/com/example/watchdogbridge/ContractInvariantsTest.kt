@@ -146,7 +146,8 @@ class ContractInvariantsTest {
             database.contains("hc2_export_queue") && database.contains("hc2_exported_record"))
         assertTrue("v4->v5 must only add the opt-in activity tables",
             database.contains("activity_spool") && database.contains("activity_window") &&
-                database.contains("activity_excluded_package") && database.contains("activity_state"))
+                database.contains("activity_excluded_package") && database.contains("activity_state") &&
+                database.contains("activity_suppressed_window"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
@@ -222,9 +223,22 @@ class ContractInvariantsTest {
             runner.contains("drain.status == \"ok\""))
         assertTrue("48-hour overlap is re-read", runner.contains("OVERLAP_MS"))
         assertTrue("suppressed batches are dropped terminally", runner.contains("ActivityPostResult.Suppressed"))
-        assertTrue("read-only states never advance the cursor",
+        assertTrue("only complete and expired windows are cursor-eligible; denied/unavailable/partial never advance",
             runner.contains("it.state == \"complete\" || it.state == \"expired\""))
+        assertTrue("totals read failure must not be swallowed into an empty list",
+            runner.contains("rawTotals == null") && runner.contains("readState = \"unavailable\""))
+        assertTrue("expired check must consider any overlapping completed total period",
+            runner.contains("total.ms > 0 && total.startMs < window.endMs && total.endMs > window.startMs"))
+        assertTrue("stalled batches retry after a bounded cooldown",
+            runner.contains("STALLED_RETRY_MS") && runner.contains("store.releaseStalled(nowMs)"))
+        assertTrue("suppressed batches fence their windows durably",
+            runner.contains("putSuppressedWindows") && runner.contains("store.suppressedWindows()"))
         assertTrue("off switch makes no store/provider/network call first", runner.contains("if (!enabled) return ActivityRunStatus(status = \"disabled\")"))
+
+        val source = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivitySource.kt")
+        assertTrue("totals lookbacks cover Android aggregate retention beyond the collection range",
+            source.contains("TotalsBuckets") && source.contains("WEEKLY_LOOKBACK_MS") &&
+                source.contains("MONTHLY_LOOKBACK_MS") && source.contains("YEARLY_LOOKBACK_MS"))
 
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/ActivityCollectWorker.kt")
         assertTrue(worker.contains("if (!prefs.isActivityCollectionEnabled())"))
@@ -252,13 +266,20 @@ class ContractInvariantsTest {
         assertTrue(ui.contains("Settings.ACTION_USAGE_ACCESS_SETTINGS"))
         assertTrue(ui.contains("isActivityCollectionEnabled()"))
         assertTrue(ui.contains("normalizeApp("))
+        assertTrue("UI offers an explicit stalled-batch recovery action", ui.contains("Retry Stalled Batches") && ui.contains("resetStalled()"))
 
         val manifest = repoFile("app/src/main/AndroidManifest.xml")
+        assertTrue("Android requires PACKAGE_USAGE_STATS for the app to be listed under Usage access and for AppOps GET_USAGE_STATS to return MODE_ALLOWED",
+            manifest.contains("android.permission.PACKAGE_USAGE_STATS"))
+        assertTrue("PACKAGE_USAGE_STATS is a protected permission and must carry the lint ignore",
+            manifest.contains("tools:ignore=\"ProtectedPermissions\""))
         assertFalse("no AccessibilityService may be declared",
             manifest.contains("AccessibilityService") || manifest.contains("BIND_ACCESSIBILITY_SERVICE") ||
                 manifest.contains("accessibilityservice"))
-        assertFalse("activity collection adds no content/usage permission beyond Usage Access settings",
-            manifest.contains("PACKAGE_USAGE_STATS") || manifest.contains("BIND_NOTIFICATION_LISTENER_SERVICE"))
+        assertFalse("no notification-listener or content permissions may be declared",
+            manifest.contains("BIND_NOTIFICATION_LISTENER_SERVICE") || manifest.contains("READ_SMS") ||
+                manifest.contains("READ_CONTACTS") || manifest.contains("READ_CALL_LOG") ||
+                manifest.contains("RECORD_AUDIO"))
 
         val readme = repoFile("docs/ACTIVITY_COLLECTION.md")
         assertTrue(readme.contains("device.activity/1"))

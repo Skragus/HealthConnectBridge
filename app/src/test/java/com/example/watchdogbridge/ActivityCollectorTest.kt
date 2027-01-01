@@ -501,7 +501,15 @@ class ActivityCollectorTest {
     }
 
     @Test
-    fun suppressedIsTerminalDroppedNeverResentAndDoesNotAdvanceCursor() = withEnv { env ->
+    fun suppressedIsTerminalDroppedFencesWindowsNeverResentAndDoesNotAdvanceCursor() = withEnv { env ->
+        val newWindowStart = lastCompleted // [Jan 4 18:00, Jan 5 00:00) is not part of the first run
+        env.source.eventsByWindow = { start, _ ->
+            if (start == newWindowStart) {
+                RawUsageRead(listOf(eventOf("screen.on", newWindowStart + 1000, null)))
+            } else {
+                RawUsageRead(emptyList())
+            }
+        }
         env.transport.handler = { ActivityPostResult.Suppressed(emptyList()) }
         val run1 = runner(env).run(enabled = true)
         assertEquals("suppressed", run1.status)
@@ -509,13 +517,34 @@ class ActivityCollectorTest {
         assertEquals("suppressed never advances the cursor", 0L, env.store.runtime().cursorMs)
         assertEquals(1, env.transport.bodies.size)
         val suppressedBody = env.transport.bodies.single()
+        val suppressedWindows = coverage(suppressedBody).map { "${Instant.parse(it.start).toEpochMilli()}:${Instant.parse(it.end).toEpochMilli()}" }.toSet()
+        assertEquals(124, suppressedWindows.size)
+        assertEquals("suppressed windows are fenced durably", suppressedWindows, env.store.suppressedWindows())
+        val readsAfterRun1 = env.source.readEventsCalls
 
+        // Same clock: every due window is fenced -> nothing is re-read or resent under a new batch_id.
         env.transport.handler = { ackStored() }
         val run2 = runner(env).run(enabled = true)
-        assertEquals("ok", run2.status)
-        assertEquals("dropped suppressed batch is never resent", 2, env.transport.bodies.size)
-        assertNotEquals(batchId(suppressedBody), batchId(env.transport.bodies[1]))
-        assertEquals(lastCompleted, env.store.runtime().cursorMs)
+        assertEquals("suppressed", run2.status)
+        assertEquals("fenced suppressed windows are never resent", 1, env.transport.bodies.size)
+        assertEquals("fenced suppressed windows are never re-read", readsAfterRun1, env.source.readEventsCalls)
+        assertEquals(0L, env.store.runtime().cursorMs)
+
+        // Six hours later a new (unfenced) window appears: only that window is read and sent.
+        val clock2 = lastCompleted + ActivityContract.WINDOW_MS + 60_000
+        val run3 = runner(env, clock = { clock2 }).run(enabled = true)
+        assertEquals("ok", run3.status)
+        assertEquals("only the new unfenced window is sent", 2, env.transport.bodies.size)
+        val run3Body = env.transport.bodies[1]
+        assertNotEquals(batchId(suppressedBody), batchId(run3Body))
+        val cov3 = coverage(run3Body)
+        assertEquals(1, cov3.size)
+        assertEquals(ActivityContract.ts(newWindowStart), cov3.single().start)
+        assertEquals("complete", cov3.single().state)
+        assertEquals(1, cov3.single().count)
+        assertEquals(1, run3.windowsRead)
+        assertEquals(lastCompleted + ActivityContract.WINDOW_MS, env.store.runtime().cursorMs)
+        assertFalse("no suppressed window was resent", coverage(run3Body).any { it.start == "2027-01-04T12:00:00Z" })
     }
 
     @Test
@@ -640,5 +669,146 @@ class ActivityCollectorTest {
         assertEquals(0, run2.pending)
         assertEquals(lastCompleted, env.store.runtime().cursorMs)
         assertEquals(0, env.dao.allBatches().size)
+    }
+
+    @Test
+    fun totalsReadFailureMarksWindowsUnavailableAndDoesNotAdvanceCursor() = withEnv { env ->
+        val eventWindow = lastCompleted - ActivityContract.WINDOW_MS
+        env.source.eventsByWindow = { start, _ ->
+            if (start == eventWindow) {
+                RawUsageRead(listOf(eventOf("app.resumed", eventWindow + 1000, "com.example.app", "com.example.app/.Main")))
+            } else {
+                RawUsageRead(emptyList())
+            }
+        }
+        env.source.totalsError = IllegalStateException("synthetic aggregate read failure")
+
+        val run1 = runner(env).run(enabled = true)
+        assertEquals("unavailable", run1.status)
+        assertEquals("no events are read when totals failed", 0, env.source.readEventsCalls)
+        val cov = coverage(env.transport.bodies.single())
+        assertEquals(124, cov.size)
+        assertTrue("a totals read failure marks every window unavailable/0", cov.all { it.state == "unavailable" && it.count == 0 })
+        assertFalse("no window is complete/0 when totals failed", cov.any { it.state == "complete" })
+        assertEquals(0L, env.store.runtime().cursorMs)
+        assertFalse(env.store.runtime().firstRunDone)
+
+        // Once aggregate reads succeed the same windows are re-read and the cursor can advance.
+        env.source.totalsError = null
+        val run2 = runner(env).run(enabled = true)
+        assertEquals("ok", run2.status)
+        assertEquals(lastCompleted, env.store.runtime().cursorMs)
+        assertTrue(env.store.runtime().firstRunDone)
+    }
+
+    @Test
+    fun expiredIsDetectedFromWeeklyAndMonthlyTotalsWithoutDailyAggregates() = withEnv { env ->
+        // Mid-year first run: Android keeps only ~7 days of daily aggregates, so old windows
+        // with zero events must be expired based on weekly/monthly totals alone.
+        val clock = Instant.parse("2027-07-15T12:00:00Z").toEpochMilli()
+        val last = ActivityContract.floorSixHour(clock) // 2027-07-15T12:00:00Z
+        val weeklyStart = Instant.parse("2027-07-05T00:00:00Z").toEpochMilli() // Monday
+        val monthlyStart = Instant.parse("2027-06-01T00:00:00Z").toEpochMilli()
+        val monthlyEnd = Instant.parse("2027-07-01T00:00:00Z").toEpochMilli()
+        env.source.totals = listOf(
+            RawAppTotal("com.example.used", "weekly", weeklyStart, weeklyStart + 7 * ActivityContract.DAY_MS, 5_400_000, null),
+            RawAppTotal("com.example.used", "monthly", monthlyStart, monthlyEnd, 20_000_000, null),
+        )
+
+        val status = runner(env, clock = { clock }).run(enabled = true)
+        assertEquals("ok", status.status)
+        val cov = coverage(env.transport.bodies.single())
+        val totalsOut = totals(env.transport.bodies.single())
+        assertTrue("no daily aggregate exists in this scenario", totalsOut.none { it.second == "daily" })
+        assertEquals(setOf("weekly", "monthly"), totalsOut.map { it.second }.toSet())
+
+        // Inside the weekly bucket only (outside monthly): zero events + weekly usage => expired.
+        val weeklyWindow = cov.single { it.start == "2027-07-06T00:00:00Z" }
+        assertEquals("expired", weeklyWindow.state)
+        assertEquals(0, weeklyWindow.count)
+        // Inside the monthly bucket only (outside weekly/daily): expired.
+        val monthlyWindow = cov.single { it.start == "2027-06-15T00:00:00Z" }
+        assertEquals("expired", monthlyWindow.state)
+        assertEquals(0, monthlyWindow.count)
+        // After both buckets end and with no usage at all: genuinely complete/0.
+        val unused = cov.single { it.start == "2027-07-14T12:00:00Z" }
+        assertEquals("complete", unused.state)
+        assertEquals(0, unused.count)
+        assertFalse(
+            "zero-event windows with weekly/monthly usage are never complete/0",
+            cov.any { it.state == "complete" && it.count == 0 && (it.start == "2027-07-06T00:00:00Z" || it.start == "2027-06-15T00:00:00Z") },
+        )
+        // Every window was read successfully (complete or expired), so the cursor advances.
+        assertEquals(last, env.store.runtime().cursorMs)
+        assertTrue(env.store.runtime().firstRunDone)
+    }
+
+    @Test
+    fun stalledBatchRecoversAfterCooldownAndServerBecomesAvailable() = withEnv { env ->
+        var clock = nowMs
+        env.transport.handler = { ActivityPostResult.Disabled(503, "device_activity_disabled") }
+        val r = runner(env, clock = { clock }, maxAttempts = 2)
+        assertEquals("retry", r.run(enabled = true).status)
+        assertEquals("stalled", r.run(enabled = true).status)
+        val stalled = env.dao.allBatches().single()
+        assertEquals("stalled", stalled.state)
+        assertEquals(2, stalled.attempts)
+        assertEquals(nowMs + ActivityCollectRunner.STALLED_RETRY_MS, stalled.nextAttemptAt)
+        assertEquals(0L, env.store.runtime().cursorMs)
+        val postsAfterStall = env.transport.bodies.size
+        assertEquals(2, postsAfterStall)
+
+        // Inside the cooldown: still stalled, no provider read, no post.
+        clock = nowMs + ActivityCollectRunner.STALLED_RETRY_MS - 1000
+        val cooling = r.run(enabled = true)
+        assertEquals("stalled", cooling.status)
+        assertEquals(1, cooling.stalled)
+        assertEquals(postsAfterStall, env.transport.bodies.size)
+        assertEquals(1, env.dao.stalledCount())
+
+        // Cooldown elapsed and the server now answers: the stalled batch is replayed verbatim,
+        // accepted, and collection resumes (new windows read, cursor advances).
+        clock = nowMs + ActivityCollectRunner.STALLED_RETRY_MS + 1000
+        env.transport.handler = { ackStored() }
+        val recovered = r.run(enabled = true)
+        assertEquals("ok", recovered.status)
+        assertEquals(0, recovered.stalled)
+        assertEquals(0, recovered.pending)
+        assertEquals("stalled batch replay uses the identical spooled body", env.transport.bodies[postsAfterStall], env.transport.bodies.first())
+        assertEquals(0, env.dao.allBatches().size)
+        assertEquals(0, env.dao.stalledCount())
+        assertTrue("collection recovers after the server starts answering", env.store.runtime().cursorMs > 0L)
+        assertTrue(env.store.runtime().firstRunDone)
+    }
+
+    @Test
+    fun ownerRetryMovesStalledBatchBackToPendingAndReplaysSameBody() = withEnv { env ->
+        env.transport.handler = { ActivityPostResult.Disabled(503, "device_activity_disabled") }
+        val r = runner(env, maxAttempts = 2)
+        r.run(enabled = true)
+        r.run(enabled = true)
+        assertEquals("stalled", env.dao.allBatches().single().state)
+        assertEquals(1, env.dao.stalledCount())
+        assertEquals(0, env.dao.pendingCount())
+        val originalBody = env.transport.bodies.first()
+        assertEquals(2, env.transport.bodies.size)
+
+        // Explicit owner recovery (UI "Retry Stalled Batches" -> resetStalled): stalled -> pending,
+        // attempts reset, durable body kept; it retries immediately, before any cooldown.
+        env.store.resetStalled()
+        assertEquals(0, env.dao.stalledCount())
+        assertEquals(1, env.dao.pendingCount())
+        val released = env.dao.pendingBatches().single()
+        assertEquals(0, released.attempts)
+        assertEquals(0L, released.nextAttemptAt)
+        assertEquals(originalBody, released.bodyJson)
+
+        env.transport.handler = { ackStored() }
+        val run = r.run(enabled = true)
+        assertEquals("ok", run.status)
+        assertEquals("owner-retried batch replays the identical body", env.transport.bodies[2], originalBody)
+        assertEquals(0, env.dao.allBatches().size)
+        assertEquals(0, env.dao.stalledCount())
+        assertTrue(env.store.runtime().cursorMs > 0L)
     }
 }

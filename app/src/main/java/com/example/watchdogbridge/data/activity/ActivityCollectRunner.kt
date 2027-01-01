@@ -6,7 +6,9 @@ import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.hc2.CanonicalJson
 import com.example.watchdogbridge.data.local.ActivityWindowStateRow
 import com.example.watchdogbridge.data.local.AppDatabase
+import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
+import java.time.Instant
 import java.util.UUID
 
 /** Redacted run summary for logs/UI: counts, states and timestamps only — never app names or event content. */
@@ -60,6 +62,10 @@ class ActivityCollectRunner(
     private val maxAttempts: Int = 5,
 ) {
     companion object {
+        /** After exhausting bounded retry attempts a stalled batch waits this long, then retries
+         *  automatically with its attempts reset. The UI also offers an explicit retry action. */
+        const val STALLED_RETRY_MS = 24L * 60L * 60L * 1000L
+
         fun defaultRunner(
             context: Context,
             prefs: PreferencesRepository,
@@ -106,9 +112,12 @@ class ActivityCollectRunner(
 
         val nowMs = now()
         var runtime = store.runtime()
+        // Bounded recovery: a stalled batch whose cooldown elapsed returns to pending with
+        // attempts reset, so rollout-state 503/404 never disables collection permanently.
+        store.releaseStalled(nowMs)
         val exclusions = store.exclusions()
 
-        // A stalled (bounded, exhausted) spool pauses collection: spool kept, status visible.
+        // Stalled batches still inside their cooldown pause collection: spool kept, status visible.
         val stalledBefore = store.stalledCount()
         if (stalledBefore > 0) {
             runtime = runtime.copy(lastRunAt = nowMs, lastStatus = "stalled")
@@ -118,7 +127,7 @@ class ActivityCollectRunner(
 
         // 1. Drain previously spooled durable batches verbatim before reading anything new.
         if (store.pendingCount() > 0) {
-            val drain = uploadPending()
+            val drain = uploadPending(nowMs)
             if (drain.remaining > 0 || drain.status != "ok") {
                 runtime = runtime.copy(lastRunAt = nowMs, lastStatus = drain.status)
                 store.saveRuntime(runtime)
@@ -137,56 +146,70 @@ class ActivityCollectRunner(
         }
         val earliestAllowed = lastCompleted - ActivityContract.MAX_WINDOWS_PER_RUN * ActivityContract.WINDOW_MS
         val windows = buildWindows(maxOf(desiredStart, earliestAllowed), lastCompleted)
+        // Windows under a durable suppression fence (terminal server erasure) are never
+        // re-read or resent; the fence keeps `suppressed` terminal across runs.
+        val fenced = store.suppressedWindows()
+        val activeWindows = windows.filter { it.key() !in fenced }
 
         // 3. Access and unlock gates BEFORE any UsageEvents read.
-        val readState: String
+        var readState: String
         val coverage = mutableListOf<ActivityCoverage>()
         val allEvents = mutableListOf<ActivityEvent>()
         var totals = emptyList<ActivityTotal>()
-        if (source.usageAccess() != UsageAccess.GRANTED) {
+        if (windows.isNotEmpty() && activeWindows.isEmpty()) {
+            // Every due window is fenced by a terminal suppression response: nothing to send.
+            readState = "suppressed"
+        } else if (source.usageAccess() != UsageAccess.GRANTED) {
             // Permission missing: never read UsageEvents and never advance the cursor.
             readState = "permission_denied"
-            windows.forEach { coverage.add(ActivityCoverage(it.startMs, it.endMs, "denied", 0)) }
+            activeWindows.forEach { coverage.add(ActivityCoverage(it.startMs, it.endMs, "denied", 0)) }
         } else if (!source.isDeviceUnlocked()) {
             // Locked / not unlocked since boot: never read UsageEvents and never advance the cursor.
             readState = "device_locked"
-            windows.forEach { coverage.add(ActivityCoverage(it.startMs, it.endMs, "unavailable", 0)) }
+            activeWindows.forEach { coverage.add(ActivityCoverage(it.startMs, it.endMs, "unavailable", 0)) }
         } else {
-            readState = "ok"
-            val rawTotals = try {
-                source.readTotals(windows.firstOrNull()?.startMs ?: lastCompleted, nowMs)
+            val rawTotals: List<RawAppTotal>? = try {
+                source.readTotals(activeWindows.firstOrNull()?.startMs ?: lastCompleted, nowMs)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                emptyList()
+                null
             }
-            totals = prepareTotals(rawTotals, exclusions, nowMs)
-            for (window in windows) {
-                val read = try {
-                    source.readEvents(window.startMs, window.endMs)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: SecurityException) {
-                    null
-                } catch (_: Throwable) {
-                    null
+            if (rawTotals == null) {
+                // Aggregate totals failed: expired-vs-unused cannot be distinguished, so no
+                // window is declared complete/0 and the cursor does not advance.
+                readState = "unavailable"
+                activeWindows.forEach { coverage.add(ActivityCoverage(it.startMs, it.endMs, "unavailable", 0)) }
+            } else {
+                readState = "ok"
+                totals = prepareTotals(rawTotals, exclusions, nowMs)
+                for (window in activeWindows) {
+                    val read = try {
+                        source.readEvents(window.startMs, window.endMs)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: SecurityException) {
+                        null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (read == null) {
+                        // Provider read failed: unavailable, never complete/0, cursor does not advance.
+                        coverage.add(ActivityCoverage(window.startMs, window.endMs, "unavailable", 0))
+                        continue
+                    }
+                    val mapped = read.events.asSequence()
+                        .filter { it.timestampMs >= window.startMs && it.timestampMs < window.endMs }
+                        .mapNotNull { mapRawEvent(it, exclusions) }
+                        .toList()
+                    val state = when {
+                        read.truncated -> "partial"
+                        mapped.isEmpty() && hasAggregateUsage(window, totals) -> "expired"
+                        else -> "complete"
+                    }
+                    coverage.add(ActivityCoverage(window.startMs, window.endMs, state, mapped.size))
+                    allEvents.addAll(mapped)
                 }
-                if (read == null) {
-                    // Provider read failed: unavailable, never complete/0, cursor does not advance.
-                    coverage.add(ActivityCoverage(window.startMs, window.endMs, "unavailable", 0))
-                    continue
-                }
-                val mapped = read.events.asSequence()
-                    .filter { it.timestampMs >= window.startMs && it.timestampMs < window.endMs }
-                    .mapNotNull { mapRawEvent(it, exclusions) }
-                    .toList()
-                val state = when {
-                    read.truncated -> "partial"
-                    mapped.isEmpty() && hasAggregateUsage(window, totals) -> "expired"
-                    else -> "complete"
-                }
-                coverage.add(ActivityCoverage(window.startMs, window.endMs, state, mapped.size))
-                allEvents.addAll(mapped)
             }
         }
 
@@ -233,7 +256,7 @@ class ActivityCollectRunner(
         }
 
         // 5. Upload pending batches oldest-first; stop on the first retryable/auth failure.
-        val drain = uploadPending()
+        val drain = uploadPending(nowMs)
         val status = if (drain.status != "ok") drain.status else readState
 
         // 6. Cursor advances ONLY when every batch of this run was acknowledged (200 stored/replay)
@@ -253,7 +276,7 @@ class ActivityCollectRunner(
             firstRunDone = firstRunDone,
             lastRunAt = nowMs,
             lastStatus = status,
-            lastWindows = windows.size,
+            lastWindows = activeWindows.size,
             lastEvents = allEvents.size,
             lastBatches = batches.size,
         )
@@ -261,7 +284,7 @@ class ActivityCollectRunner(
         return statusOf(
             status = status,
             runtime = runtime,
-            windowsRead = windows.size,
+            windowsRead = activeWindows.size,
             events = allEvents.size,
             batchesSpooled = spooledIds.size,
             acked = drain.acked,
@@ -269,7 +292,7 @@ class ActivityCollectRunner(
         )
     }
 
-    private suspend fun uploadPending(): Drain {
+    private suspend fun uploadPending(nowMs: Long): Drain {
         val acked = mutableSetOf<String>()
         var dropped = 0
         var status = "ok"
@@ -278,7 +301,9 @@ class ActivityCollectRunner(
         while (true) {
             val batch = store.pendingBatches().firstOrNull() ?: break
             if (batch.attempts >= maxAttempts) {
-                store.markAttempt(batch, batch.lastError ?: "retry_exhausted", "stalled")
+                store.markAttempt(
+                    batch, batch.lastError ?: "retry_exhausted", "stalled", nowMs + STALLED_RETRY_MS,
+                )
                 status = "stalled"
                 break
             }
@@ -290,7 +315,10 @@ class ActivityCollectRunner(
                     acked.add(batch.batchId)
                 }
                 is ActivityPostResult.Suppressed -> {
-                    // Terminal for collectors: drop the spooled batch, never retry or resend it.
+                    // Terminal for collectors: drop the spooled batch and fence its windows so
+                    // they are never re-read or resent under a new batch_id.
+                    val keys = coverageKeysOf(batch.bodyJson)
+                    if (keys.isNotEmpty()) store.putSuppressedWindows(keys, nowMs)
                     store.deleteBatch(batch.batchId)
                     dropped++
                     hadSuppressed = true
@@ -320,9 +348,11 @@ class ActivityCollectRunner(
                         else -> "retry"
                     }
                     val attempts = batch.attempts + 1
-                    val state = if (attempts >= maxAttempts) "stalled" else "pending"
-                    store.markAttempt(batch.copy(attempts = attempts), code, state)
-                    status = if (state == "stalled") "stalled" else "retry"
+                    val exhausted = attempts >= maxAttempts
+                    val state = if (exhausted) "stalled" else "pending"
+                    val nextAttemptAt = if (exhausted) nowMs + STALLED_RETRY_MS else 0L
+                    store.markAttempt(batch.copy(attempts = attempts), code, state, nextAttemptAt)
+                    status = if (exhausted) "stalled" else "retry"
                     break
                 }
                 is ActivityPostResult.AuthFailure -> {
@@ -360,12 +390,31 @@ class ActivityCollectRunner(
         return out.distinctBy { it.identity() }
     }
 
-    /** Zero events but non-zero aggregate usage in a window means Android pruned the event log (expired). */
+    /**
+     * Zero events but non-zero aggregate usage in ANY overlapping completed total bucket
+     * (daily, weekly, monthly or yearly) means Android pruned the event log (expired).
+     * Daily aggregates expire after ~7 days while weekly/monthly/yearly buckets remain, so
+     * a 31-day backfill must consider every period, not daily only.
+     */
     private fun hasAggregateUsage(window: ActivityWindow, totals: List<ActivityTotal>): Boolean =
         totals.any { total ->
-            total.period == "daily" && total.ms > 0 &&
-                total.startMs < window.endMs && total.endMs > window.startMs
+            total.ms > 0 && total.startMs < window.endMs && total.endMs > window.startMs
         }
+
+    private fun ActivityWindow.key(): String = "$startMs:$endMs"
+
+    /** Coverage window keys ("startMs:endMs") of a suppressed batch body, for the durable fence. */
+    private fun coverageKeysOf(bodyJson: String): List<String> = try {
+        val obj = JsonParser.parseString(bodyJson).asJsonObject
+        obj.getAsJsonArray("coverage")?.mapNotNull { element ->
+            val entry = element.asJsonObject
+            val start = entry.get("start")?.asString ?: return@mapNotNull null
+            val end = entry.get("end")?.asString ?: return@mapNotNull null
+            "${Instant.parse(start).toEpochMilli()}:${Instant.parse(end).toEpochMilli()}"
+        } ?: emptyList()
+    } catch (_: Exception) {
+        emptyList()
+    }
 
     private suspend fun statusOf(
         status: String,

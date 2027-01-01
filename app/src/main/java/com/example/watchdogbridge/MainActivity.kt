@@ -245,6 +245,27 @@ class MainActivity : ComponentActivity() {
                                 }
                             }) { Text("Collect now") }
                         }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                lifecycleScope.launch {
+                                    val reset = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val dao = AppDatabase.getDatabase(applicationContext).activityDao()
+                                            dao.resetStalled()
+                                            dao.stalledCount()
+                                        }
+                                    }
+                                    reset.onSuccess { remaining ->
+                                        if (remaining == 0) {
+                                            activityStatus = "Stalled batches queued for retry"
+                                            WorkerUtil.scheduleActivityCollection(applicationContext)
+                                        } else {
+                                            activityStatus = "Could not reset stalled batches"
+                                        }
+                                    }.onFailure { activityStatus = "Could not reset stalled batches" }
+                                }
+                            }) { Text("Retry Stalled Batches") }
+                        }
                         if (activityStatus.isNotBlank()) Text(activityStatus, style = MaterialTheme.typography.bodySmall)
                         HorizontalDivider()
                         Text("App Updates", style = MaterialTheme.typography.titleMedium)

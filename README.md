@@ -102,10 +102,13 @@ A Settings section **Android Activity History** (switch **OFF by default**)
 lets the bridge collect Android activity history and upload it to
 `POST /v1/ingest/device-activity` in the `device.activity/1` format. It needs
 three explicit owner actions: the switch, Android **Usage Access**
-(`Settings.ACTION_USAGE_ACCESS_SETTINGS`), and a **dedicated device-activity
-producer credential** stored separately from the hc/2 key. While the switch
-is off there is no UsageEvents read, no upload and no spool write. The app
-declares no AccessibilityService and requests no Accessibility access.
+(`Settings.ACTION_USAGE_ACCESS_SETTINGS`; the manifest declares
+`PACKAGE_USAGE_STATS` with the protected-permission lint ignore so the app is
+listed there and AppOps can ever allow it — the grant is still manual), and a
+**dedicated device-activity producer credential** stored separately from the
+hc/2 key. While the switch is off there is no UsageEvents read, no upload and
+no spool write. The app declares no AccessibilityService and requests no
+Accessibility access.
 
 - **Only native, privacy-filtered fields:** UsageEvents type/timestamp/package/
   class for nine mapped phone event types (`app.resumed`, `app.paused`,
@@ -117,10 +120,13 @@ declares no AccessibilityService and requests no Accessibility access.
   spooling or storage.
 - **Coverage is never zero for unreadable periods:** `complete` (0 only when
   the read succeeded and the window was unused), `partial`, `unavailable`
-  (locked or read failure, count 0), `denied` (no Usage Access, count 0) and
-  `expired` (zero events but non-zero aggregate usage — Android already pruned
-  the event log, count 0). First run backfills at most 31 days of available
-  events and completed totals separately, noting actual retention.
+  (locked, read failure or aggregate-totals read failure, count 0), `denied`
+  (no Usage Access, count 0) and `expired` (zero events but non-zero aggregate
+  usage in any overlapping completed daily/weekly/monthly/yearly total —
+  Android already pruned the event log, count 0). First run backfills at most
+  31 days of available events and completed totals separately (totals reach
+  back to Android's real retention: ~4 weeks weekly, ~6 months monthly, the
+  previous calendar year), noting actual retention.
 - **Separate six-hour worker:** `ActivityCollect` (unique name, `UPDATE`
   policy so reboot/upgrade keeps one job, network + battery-not-low
   constraints, exponential backoff) owns collection and upload; it is fully
@@ -131,12 +137,16 @@ declares no AccessibilityService and requests no Accessibility access.
   late events are stored and the server dedupes by identity. Every batch body
   is persisted in Room before the first send and replayed verbatim with the
   same `batch_id`; the cursor advances only after HTTP 200 `stored`/`replay`
-  acknowledgement of every batch the run spooled. `suppressed` is terminal
-  (dropped, never resent); `503 device_activity_disabled`, `429`, `5xx` and
-  network errors keep the spool with bounded retries and a visible stalled
-  status; `401`/`403` stop the run without a retry loop.
+  acknowledgement of every batch the run spooled (`denied`, `unavailable` and
+  `partial` windows never advance it; `complete` and `expired` do). `suppressed`
+  is terminal: the batch is dropped, its windows are fenced durably and never
+  resent; `503 device_activity_disabled`, `429`, `5xx`, `404`/`405` and network
+  errors keep the spool with bounded retries — an exhausted batch is `stalled`,
+  retries automatically after a 24-hour cooldown, and can be reset immediately
+  with **Retry Stalled Batches**; `401`/`403` stop the run without a retry loop.
 - Room 4 → 5 is additive (`activity_spool`, `activity_window`,
-  `activity_excluded_package`, `activity_state`). Status line and logs show
+  `activity_excluded_package`, `activity_suppressed_window`,
+  `activity_state`). Status line and logs show
   counts/state only, never app names. Live uploads additionally wait on the
   ContextKernel deployment residuals (route proxy/switch/producer credential)
   listed in [docs/ACTIVITY_COLLECTION.md](docs/ACTIVITY_COLLECTION.md); the app

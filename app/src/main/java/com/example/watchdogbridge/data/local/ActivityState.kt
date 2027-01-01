@@ -27,6 +27,8 @@ data class ActivitySpoolBatch(
     val lastError: String? = null,
     val state: String = "pending",
     val coveredEndMs: Long = 0,
+    /** Epoch ms after which a stalled batch is retried automatically (0 = not stalled). */
+    val nextAttemptAt: Long = 0,
 )
 
 /** Last observed coverage state per six-hour window (counts/state only, never app names). */
@@ -43,6 +45,16 @@ data class ActivityWindowStateRow(
 data class ActivityExcludedPackage(
     @PrimaryKey val packageName: String,
     val addedAt: Long,
+)
+
+/**
+ * Durable terminal-suppression fence: coverage windows of a batch the server answered with
+ * `batch_status: suppressed` are never re-read or resent under a new batch id.
+ */
+@Entity(tableName = "activity_suppressed_window")
+data class ActivitySuppressedWindow(
+    @PrimaryKey val windowKey: String,
+    val suppressedAt: Long,
 )
 
 /** Durable collection cursor and first-run completion (single row, id = 1). */
@@ -104,4 +116,18 @@ interface ActivityDao {
 
     @Query("SELECT COUNT(*) FROM activity_spool WHERE state = 'stalled'")
     suspend fun stalledCount(): Int
+
+    /** Bounded recovery: stalled batches past their cooldown return to pending with attempts reset. */
+    @Query("UPDATE activity_spool SET state = 'pending', attempts = 0, nextAttemptAt = 0 WHERE state = 'stalled' AND nextAttemptAt <= :now")
+    suspend fun releaseStalled(now: Long)
+
+    /** Explicit owner recovery: every stalled batch returns to pending with attempts reset. */
+    @Query("UPDATE activity_spool SET state = 'pending', attempts = 0, nextAttemptAt = 0 WHERE state = 'stalled'")
+    suspend fun resetStalled()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putSuppressedWindows(rows: List<ActivitySuppressedWindow>)
+
+    @Query("SELECT windowKey FROM activity_suppressed_window")
+    suspend fun suppressedWindowKeys(): List<String>
 }

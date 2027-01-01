@@ -8,6 +8,7 @@ import com.example.watchdogbridge.data.activity.ActivityEvent
 import com.example.watchdogbridge.data.activity.ActivityPostResult
 import com.example.watchdogbridge.data.activity.ActivityResponseParser
 import com.example.watchdogbridge.data.activity.ActivityTotal
+import com.example.watchdogbridge.data.activity.TotalsBuckets
 import com.example.watchdogbridge.data.activity.UsageEventMapping
 import com.example.watchdogbridge.data.hc2.CanonicalJson
 import com.google.gson.JsonObject
@@ -453,5 +454,70 @@ class ActivityContractTest {
         val eventReads = Regex("\\bevent\\.(\\w+)").findAll(source).map { it.groupValues[1] }.toSet()
         assertTrue("unexpected UsageEvents.Event field reads: $eventReads", eventReads.containsAll(setOf("eventType", "timeStamp", "packageName", "className")))
         assertTrue(eventReads.all { it in setOf("eventType", "timeStamp", "packageName", "className") })
+    }
+
+    @Test
+    fun totalsBucketsCoverAndroidAggregateRetentionWithCompletedBucketsOnly() {
+        val zone = java.time.ZoneOffset.UTC
+        val now = Instant.parse("2027-07-15T12:00:00Z").toEpochMilli()
+        val from = now - ActivityContract.MAX_LOOKBACK_MS // first-run 31-day lookback
+        val buckets = TotalsBuckets.completed(now, from, zone)
+        val byPeriod = buckets.groupBy { it.period }
+
+        // Daily covers the collection range (~31 completed days).
+        assertTrue(byPeriod.getValue("daily").size in 30..32)
+        // Weekly extends beyond the 31-day range to Android's ~4-week retention.
+        assertTrue("weekly buckets: ${byPeriod["weekly"]?.size}", byPeriod.getValue("weekly").size >= 4)
+        assertTrue(byPeriod.getValue("weekly").size <= TotalsBuckets.MAX_WEEKLY)
+        // Monthly reaches back ~6 months even on a mid-year first run.
+        assertTrue("monthly buckets: ${byPeriod["monthly"]?.size}", byPeriod.getValue("monthly").size >= 6)
+        assertTrue(byPeriod.getValue("monthly").size <= TotalsBuckets.MAX_MONTHLY)
+        // Yearly includes the completed previous calendar year (2026), never the in-progress one.
+        val years = byPeriod.getValue("yearly").map { Instant.ofEpochMilli(it.startMs).atZone(zone).year }
+        assertEquals(listOf(2026), years)
+
+        // Every bucket is completed (end <= now), non-empty, within the server's period bound,
+        // overlaps the lookback/retention floor, and no bucket is duplicated.
+        for (bucket in buckets) {
+            assertTrue("${bucket.period} bucket must be completed", bucket.endMs <= now)
+            assertTrue(bucket.endMs > bucket.startMs)
+            assertTrue(
+                "${bucket.period} span ${bucket.endMs - bucket.startMs}",
+                bucket.endMs - bucket.startMs <= ActivityContract.PERIOD_MAX_SPAN_MS.getValue(bucket.period),
+            )
+            val floor = when (bucket.period) {
+                "daily" -> from
+                "weekly" -> minOf(from, now - TotalsBuckets.WEEKLY_LOOKBACK_MS)
+                "monthly" -> minOf(from, now - TotalsBuckets.MONTHLY_LOOKBACK_MS)
+                else -> minOf(from, now - TotalsBuckets.YEARLY_LOOKBACK_MS)
+            }
+            assertTrue("${bucket.period} bucket must overlap its retention floor", bucket.endMs > floor)
+            assertTrue("unexpected period ${bucket.period}", bucket.period in ActivityContract.TOTAL_PERIODS)
+        }
+        assertEquals(buckets.size, buckets.map { Triple(it.period, it.startMs, it.endMs) }.toSet().size)
+        assertEquals("bucket enumeration is deterministic", buckets, TotalsBuckets.completed(now, from, zone))
+
+        // Mid-year and January clocks both include the completed previous calendar year.
+        val jan = Instant.parse("2027-01-02T03:00:00Z").toEpochMilli()
+        val janBuckets = TotalsBuckets.completed(jan, jan - ActivityContract.MAX_LOOKBACK_MS, zone)
+        assertEquals(
+            listOf(2026),
+            janBuckets.filter { it.period == "yearly" }.map { Instant.ofEpochMilli(it.startMs).atZone(zone).year },
+        )
+        assertTrue(janBuckets.all { it.endMs <= jan })
+        val jan2026 = Instant.parse("2026-01-02T03:00:00Z").toEpochMilli()
+        val jan2026Buckets = TotalsBuckets.completed(jan2026, jan2026 - ActivityContract.MAX_LOOKBACK_MS, zone)
+        assertEquals(
+            listOf(2025),
+            jan2026Buckets.filter { it.period == "yearly" }.map { Instant.ofEpochMilli(it.startMs).atZone(zone).year },
+        )
+
+        // An arbitrarily old collection range is bounded by the per-period caps.
+        val huge = TotalsBuckets.completed(now, 0L, zone).groupBy { it.period }
+        assertTrue(huge.getValue("daily").size <= TotalsBuckets.MAX_DAILY)
+        assertTrue(huge.getValue("weekly").size <= TotalsBuckets.MAX_WEEKLY)
+        assertTrue(huge.getValue("monthly").size <= TotalsBuckets.MAX_MONTHLY)
+        assertTrue(huge.getValue("yearly").size <= TotalsBuckets.MAX_YEARLY)
+        assertTrue(huge.values.flatten().all { it.endMs <= now })
     }
 }

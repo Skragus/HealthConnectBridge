@@ -154,62 +154,12 @@ class AndroidActivitySource(private val context: Context) : ActivitySource {
         val manager = usage ?: return emptyList()
         val out = mutableListOf<RawAppTotal>()
         val zone = ZoneId.systemDefault()
-        val fromDate = Instant.ofEpochMilli(fromMs).atZone(zone).toLocalDate()
-        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-
-        // Daily: completed local days overlapping [fromMs, nowMs], bounded to 40.
-        var day = fromDate
-        var count = 0
-        while (!day.isAfter(today) && count < MAX_DAILY_BUCKETS) {
-            val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            if (end <= nowMs && end > fromMs) {
-                collect(manager, UsageStatsManager.INTERVAL_DAILY, "daily", start, end, out)
-            }
-            day = day.plusDays(1)
-            count++
+        // Completed buckets only. The bucket list extends the weekly/monthly/yearly lookbacks
+        // beyond the collection range to Android's real aggregate retention (daily ~7 days,
+        // weekly ~4 weeks, monthly ~6 months, yearly ~2 years), bounded per period.
+        for (bucket in TotalsBuckets.completed(nowMs, fromMs, zone)) {
+            collect(manager, bucket.interval, bucket.period, bucket.startMs, bucket.endMs, out)
         }
-
-        // Weekly: ISO weeks (Monday start) in local time; completed weeks only.
-        var weekStart: LocalDate = fromDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-        count = 0
-        while (!weekStart.isAfter(today) && count < MAX_WEEKLY_BUCKETS) {
-            val startDate = weekStart
-            val start = startDate.atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = startDate.plusWeeks(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            if (end <= nowMs && end > fromMs) {
-                collect(manager, UsageStatsManager.INTERVAL_WEEKLY, "weekly", start, end, out)
-            }
-            weekStart = weekStart.plusWeeks(1)
-            count++
-        }
-
-        // Monthly: completed local calendar months.
-        var month = YearMonth.from(fromDate)
-        count = 0
-        while (!month.atDay(1).isAfter(today) && count < MAX_MONTHLY_BUCKETS) {
-            val start = month.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = month.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            if (end <= nowMs && end > fromMs) {
-                collect(manager, UsageStatsManager.INTERVAL_MONTHLY, "monthly", start, end, out)
-            }
-            month = month.plusMonths(1)
-            count++
-        }
-
-        // Yearly: completed local calendar years.
-        var year = Year.from(fromDate)
-        count = 0
-        while (!year.atDay(1).isAfter(today) && count < MAX_YEARLY_BUCKETS) {
-            val start = year.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            val end = year.plusYears(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            if (end <= nowMs && end > fromMs) {
-                collect(manager, UsageStatsManager.INTERVAL_YEARLY, "yearly", start, end, out)
-            }
-            year = year.plusYears(1)
-            count++
-        }
-
         return out
     }
 
@@ -249,9 +199,89 @@ class AndroidActivitySource(private val context: Context) : ActivitySource {
 
     companion object {
         const val MAX_RAW_EVENTS = 50_000
-        const val MAX_DAILY_BUCKETS = 40
-        const val MAX_WEEKLY_BUCKETS = 10
-        const val MAX_MONTHLY_BUCKETS = 4
-        const val MAX_YEARLY_BUCKETS = 3
+    }
+}
+
+/**
+ * Completed aggregate period buckets to request from queryUsageStats. Pure and
+ * unit-testable. Every bucket satisfies the server's device.activity/1 period bounds
+ * (daily <= 2 d, weekly <= 8 d, monthly <= 32 d, yearly <= 367 d) and no in-progress
+ * bucket is ever emitted. The weekly/monthly/yearly lookbacks extend beyond the collection
+ * range to Android's real aggregate retention (weekly ~4 weeks, monthly ~6 months,
+ * yearly ~2 years), bounded by fixed caps.
+ */
+object TotalsBuckets {
+    data class Bucket(val interval: Int, val period: String, val startMs: Long, val endMs: Long)
+
+    const val WEEKLY_LOOKBACK_MS = 35L * ActivityContract.DAY_MS
+    const val MONTHLY_LOOKBACK_MS = 190L * ActivityContract.DAY_MS
+    /** 365 days always reaches the whole previous calendar year. */
+    const val YEARLY_LOOKBACK_MS = 365L * ActivityContract.DAY_MS
+    const val MAX_DAILY = 40
+    const val MAX_WEEKLY = 10
+    const val MAX_MONTHLY = 16
+    const val MAX_YEARLY = 3
+
+    fun completed(nowMs: Long, fromMs: Long, zone: ZoneId = ZoneId.systemDefault()): List<Bucket> {
+        val out = mutableListOf<Bucket>()
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        fun startOfDay(date: LocalDate): Long = date.atStartOfDay(zone).toInstant().toEpochMilli()
+
+        // Daily: completed local days overlapping the collection range.
+        var day = Instant.ofEpochMilli(fromMs).atZone(zone).toLocalDate()
+        var count = 0
+        while (!day.isAfter(today) && count < MAX_DAILY) {
+            val start = startOfDay(day)
+            val end = startOfDay(day.plusDays(1))
+            if (end <= nowMs && end > fromMs) {
+                out.add(Bucket(UsageStatsManager.INTERVAL_DAILY, "daily", start, end))
+            }
+            day = day.plusDays(1)
+            count++
+        }
+
+        // Weekly: completed ISO weeks (Monday start), at least the last ~4 weeks.
+        val weeklyFrom = minOf(fromMs, nowMs - WEEKLY_LOOKBACK_MS)
+        var weekStart = Instant.ofEpochMilli(weeklyFrom).atZone(zone).toLocalDate()
+            .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        count = 0
+        while (!weekStart.isAfter(today) && count < MAX_WEEKLY) {
+            val start = startOfDay(weekStart)
+            val end = startOfDay(weekStart.plusWeeks(1))
+            if (end <= nowMs && end > weeklyFrom) {
+                out.add(Bucket(UsageStatsManager.INTERVAL_WEEKLY, "weekly", start, end))
+            }
+            weekStart = weekStart.plusWeeks(1)
+            count++
+        }
+
+        // Monthly: completed local calendar months, at least the last ~6 months.
+        val monthlyFrom = minOf(fromMs, nowMs - MONTHLY_LOOKBACK_MS)
+        var month = YearMonth.from(Instant.ofEpochMilli(monthlyFrom).atZone(zone).toLocalDate())
+        count = 0
+        while (!month.atDay(1).isAfter(today) && count < MAX_MONTHLY) {
+            val start = startOfDay(month.atDay(1))
+            val end = startOfDay(month.plusMonths(1).atDay(1))
+            if (end <= nowMs && end > monthlyFrom) {
+                out.add(Bucket(UsageStatsManager.INTERVAL_MONTHLY, "monthly", start, end))
+            }
+            month = month.plusMonths(1)
+            count++
+        }
+
+        // Yearly: completed local calendar years, at least the previous calendar year.
+        val yearlyFrom = minOf(fromMs, nowMs - YEARLY_LOOKBACK_MS)
+        var year = Year.from(Instant.ofEpochMilli(yearlyFrom).atZone(zone).toLocalDate())
+        count = 0
+        while (!year.atDay(1).isAfter(today) && count < MAX_YEARLY) {
+            val start = startOfDay(year.atDay(1))
+            val end = startOfDay(year.plusYears(1).atDay(1))
+            if (end <= nowMs && end > yearlyFrom) {
+                out.add(Bucket(UsageStatsManager.INTERVAL_YEARLY, "yearly", start, end))
+            }
+            year = year.plusYears(1)
+            count++
+        }
+        return out
     }
 }

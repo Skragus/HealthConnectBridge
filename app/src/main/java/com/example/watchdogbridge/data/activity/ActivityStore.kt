@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import com.example.watchdogbridge.data.local.ActivityExcludedPackage
 import com.example.watchdogbridge.data.local.ActivityRuntimeState
 import com.example.watchdogbridge.data.local.ActivitySpoolBatch
+import com.example.watchdogbridge.data.local.ActivitySuppressedWindow
 import com.example.watchdogbridge.data.local.ActivityWindowStateRow
 import com.example.watchdogbridge.data.local.AppDatabase
 
@@ -36,10 +37,26 @@ interface ActivityStore {
     suspend fun windowStates(): List<ActivityWindowStateRow>
     suspend fun spool(runId: String, createdAt: Long, inserts: List<ActivitySpoolInsert>): List<String>
     suspend fun pendingBatches(): List<ActivitySpoolBatch>
-    suspend fun markAttempt(batch: ActivitySpoolBatch, error: String?, state: String)
+    suspend fun markAttempt(
+        batch: ActivitySpoolBatch,
+        error: String?,
+        state: String,
+        nextAttemptAt: Long = 0,
+    )
     suspend fun deleteBatch(batchId: String)
     suspend fun pendingCount(): Int
     suspend fun stalledCount(): Int
+
+    /** Moves stalled batches whose cooldown elapsed back to pending (attempts reset, no data loss). */
+    suspend fun releaseStalled(now: Long)
+
+    /** Explicit owner recovery: moves every stalled batch back to pending (bounded, no data loss). */
+    suspend fun resetStalled()
+
+    /** Durable terminal-suppression fence: windows that must never be re-read or resent. */
+    suspend fun suppressedWindows(): Set<String>
+
+    suspend fun putSuppressedWindows(windowKeys: List<String>, at: Long)
 }
 
 class RoomActivityStore(private val database: AppDatabase) : ActivityStore {
@@ -124,8 +141,13 @@ class RoomActivityStore(private val database: AppDatabase) : ActivityStore {
 
     override suspend fun pendingBatches(): List<ActivitySpoolBatch> = dao.pendingBatches()
 
-    override suspend fun markAttempt(batch: ActivitySpoolBatch, error: String?, state: String) {
-        dao.putBatch(batch.copy(lastError = error, state = state))
+    override suspend fun markAttempt(
+        batch: ActivitySpoolBatch,
+        error: String?,
+        state: String,
+        nextAttemptAt: Long,
+    ) {
+        dao.putBatch(batch.copy(lastError = error, state = state, nextAttemptAt = nextAttemptAt))
     }
 
     override suspend fun deleteBatch(batchId: String) = dao.deleteBatch(batchId)
@@ -133,4 +155,17 @@ class RoomActivityStore(private val database: AppDatabase) : ActivityStore {
     override suspend fun pendingCount(): Int = dao.pendingCount()
 
     override suspend fun stalledCount(): Int = dao.stalledCount()
+
+    override suspend fun releaseStalled(now: Long) = dao.releaseStalled(now)
+
+    override suspend fun resetStalled() = dao.resetStalled()
+
+    override suspend fun suppressedWindows(): Set<String> = dao.suppressedWindowKeys().toSet()
+
+    override suspend fun putSuppressedWindows(windowKeys: List<String>, at: Long) {
+        if (windowKeys.isEmpty()) return
+        database.withTransaction {
+            dao.putSuppressedWindows(windowKeys.distinct().map { ActivitySuppressedWindow(it, at) })
+        }
+    }
 }

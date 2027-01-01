@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.watchdogbridge.data.local.ActivityExcludedPackage
 import com.example.watchdogbridge.data.local.ActivityRuntimeState
 import com.example.watchdogbridge.data.local.ActivitySpoolBatch
+import com.example.watchdogbridge.data.local.ActivitySuppressedWindow
 import com.example.watchdogbridge.data.local.ActivityWindowStateRow
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.data.local.DailySyncState
@@ -163,15 +164,31 @@ class ActivityMigrationTest {
                     createdAt = 20,
                     attempts = 0,
                     lastError = null,
-                    state = "pending",
+                    state = "stalled",
                     coveredEndMs = 1_800_000_000_000,
+                    nextAttemptAt = 1_800_000_100_000,
                 )
             )
-            assertEquals(1, activity.pendingCount())
+            assertEquals(1, activity.stalledCount())
+            assertEquals(1_800_000_100_000, activity.pendingBatches().firstOrNull()?.nextAttemptAt ?: activity.allBatches().single().nextAttemptAt)
+            activity.releaseStalled(1_800_000_099_999)
+            assertEquals(1, activity.stalledCount())
+            activity.releaseStalled(1_800_000_100_000)
             assertEquals(0, activity.stalledCount())
+            assertEquals(1, activity.pendingCount())
+            assertEquals(0, activity.pendingBatches().single().attempts)
+            assertEquals(1_800_000_000_000, activity.pendingBatches().single().coveredEndMs)
             assertEquals("{}", activity.pendingBatches().single().bodyJson)
             activity.deleteBatch("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
             assertEquals(0, activity.pendingCount())
+
+            activity.putSuppressedWindows(
+                listOf(
+                    ActivitySuppressedWindow("1000:2000", 21),
+                    ActivitySuppressedWindow("2000:3000", 21),
+                )
+            )
+            assertEquals(setOf("1000:2000", "2000:3000"), activity.suppressedWindowKeys().toSet())
 
             activity.putWindowStates(
                 listOf(
