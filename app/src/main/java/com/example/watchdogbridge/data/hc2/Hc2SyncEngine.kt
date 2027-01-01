@@ -7,7 +7,9 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.UUID
 import kotlin.math.ceil
@@ -119,11 +121,62 @@ class Hc2SyncEngine(
         val needsReread = mutableSetOf<String>()
         // No read spool from an interrupted run may be reused; pending units are the durable source.
         store.clearSpool()
-        for (meta in store.allPendingMeta()) {
+        val pendingMetas = store.allPendingMeta().filter { meta ->
+            meta.type in types || (meta.type == AGGREGATE_TYPE && aggregateDays.isNotEmpty())
+        }
+        val pageGroups = pendingMetas.filter { it.kind == "page" }.groupBy { it.scan ?: "" }
+        val completeScans = mutableSetOf<String>()
+        for ((scan, group) in pageGroups) {
+            val totals = group.mapNotNull { it.pageTotal }.distinct()
+            val numbers = group.mapNotNull { it.pageNo }
+            val total = totals.singleOrNull()
+            val complete = scan.isNotBlank() &&
+                group.all { it.kind == "page" && it.pageNo != null && it.pageTotal != null } &&
+                total != null && total in 1..MAX_PAGES &&
+                group.size == total && numbers.size == total &&
+                numbers.toSet() == (1..total).toSet()
+            if (complete) {
+                completeScans.add(scan)
+                continue
+            }
+            // An incomplete persisted page scan (interrupted persist or crash) is never
+            // replayed as a complete window: drop its units, invalidate its baseline and
+            // force a fresh bounded read of the window instead of counting it complete.
+            if (scan.isNotBlank()) {
+                store.deletePendingForScan(scan)
+            } else {
+                group.forEach { store.deletePending(it.requestId) }
+            }
+            val windowKey = group.first().windowKey
+            val previous = store.window(windowKey)
+            if (previous != null) {
+                store.putWindow(
+                    previous.copy(
+                        lastGoodDigest = null,
+                        lastGoodAt = null,
+                        lastState = "incomplete_scan",
+                        lastAttemptAt = epochMillis(),
+                        failureCount = previous.failureCount + 1,
+                    )
+                )
+            }
+            needsReread.add(group.first().type)
+        }
+        val emittedScans = mutableSetOf<String>()
+        val replayMetas = mutableListOf<PendingUnitMeta>()
+        for (meta in pendingMetas) {
+            if (meta.kind == "page") {
+                val scan = meta.scan ?: continue
+                if (scan !in completeScans) continue
+                if (emittedScans.add(scan)) {
+                    replayMetas.addAll(pageGroups.getValue(scan).sortedBy { it.pageNo ?: Int.MAX_VALUE })
+                }
+            } else {
+                replayMetas.add(meta)
+            }
+        }
+        for (meta in replayMetas) {
             if (run.authRejected) break
-            val allowed = meta.type in types ||
-                (meta.type == AGGREGATE_TYPE && aggregateDays.isNotEmpty())
-            if (!allowed) continue
             if (fullRead && meta.kind == "confirm") {
                 // A full read resends records; an unaccepted digest confirm is dropped.
                 store.deletePending(meta.requestId)
@@ -608,10 +661,16 @@ class Hc2SyncEngine(
                 ids.add(id)
             }
         } catch (cancelled: CancellationException) {
-            store.deleteSpool(scan)
+            // No partial page set may survive an interrupted persist: drop the units
+            // already written for this scan so replay cannot mistake them for the window.
+            withContext(NonCancellable) {
+                try { store.deletePendingForScan(scan) } catch (_: Throwable) {}
+                try { store.deleteSpool(scan) } catch (_: Throwable) {}
+            }
             throw cancelled
         } catch (error: Throwable) {
-            store.deleteSpool(scan)
+            try { store.deletePendingForScan(scan) } catch (_: Throwable) {}
+            try { store.deleteSpool(scan) } catch (_: Throwable) {}
             throw error
         }
         store.deleteSpool(scan)

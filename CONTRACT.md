@@ -92,7 +92,11 @@ page at a time, each raw page is durably spooled before the next provider read,
 each page body is built from one spool page at a time, and all page units are
 persisted in Room before the first send (the window is never materialised as
 one record list or as all page bodies in heap at once). Pending replay loads
-one persisted body at a time. Partial, failed, permission-limited and
+one persisted body at a time and replays a pending page scan only when the
+scan is complete (pages `1..pageTotal` all present and consistent); an
+interrupted persist cannot leave a partial page set, and any incomplete scan
+is dropped, its window baseline cleared and the window re-read instead of
+being counted complete (`incomplete_scan`). Partial, failed, permission-limited and
 unavailable reads never advance the last-good digest. The last delete batch of
 a drain carries the next Changes cursor, and that cursor is persisted only
 after durable acceptance of that batch; a drain with no deletions persists the
@@ -109,6 +113,8 @@ run and the cursor advances only once that window or delete batch is accepted.
 `Hc2EngineTest.rereadRequiredClearsBaselineAndResendsFullWithFreshRequestId`,
 `Hc2EngineTest.largeWindowIsPagedWithPersistedPagesAndFinalDigest`,
 `Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`,
+`Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
+`Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
 `Hc2EngineTest.failedUploadReplaysIdenticalRequestAfterRestart`,
 `Hc2EngineTest.deletesUseChangesCursorAndAdvanceOnlyAfterAcceptance`,
 `Hc2EngineTest.permanentRejectionDoesNotAdvanceChangesCursor`,
@@ -259,6 +265,8 @@ ack (`worker_error:<SimpleName>`) and a failure result instead of a silent
 process death or retry loop, and a cancelled worker persists a durable terminal
 ack (`worker_cancelled`) that the next worker start flushes.
 *Evidence:* `Hc2EngineTest.denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory`,
+`Hc2EngineTest.interruptedStreamedPagePersistCleansPartialPagesAndRereadsWindow`,
+`Hc2EngineTest.incompletePersistedPageScanIsNeverReplayedAsComplete`,
 `Hc2EngineTest.unreadableTypeIsReportedFailedWhileOtherTypesComplete`,
 `RemoteSyncDispatchTest.datedRequestWithUnreadableTypeAcksTerminalFailureNamingType`,
 `RemoteSyncDispatchTest.workerCancellationPersistsTerminalRemoteAck`,

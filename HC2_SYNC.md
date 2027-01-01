@@ -210,7 +210,13 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   `hc2_read_spool` before the next provider page is read, and the page body is
   built/persisted one spool page at a time into `hc2_pending_unit`; all page
   units are still persisted before the first send and replayed verbatim, and
-  pending replay fetches one body at a time. Page bodies keep the same shape
+  pending replay fetches one body at a time. An interrupted page persist (error
+  or cancellation) deletes the already-persisted page units for that scan under
+  `NonCancellable` and drops the spool, and pending replay verifies a page scan
+  is complete (`1..pageTotal`, consistent total) before treating the type as
+  replayed: an incomplete scan is dropped, its window baseline cleared and the
+  window re-read, so a partial page set can never be counted complete or ack
+  success. Page bodies keep the same shape
   (`scan`, `number`, `total`), the same page sizes, deterministic
   `metadata.id` ordering inside each bounded page and the same window-digest
   behaviour (pages are still digested by Kernel; small windows keep local
@@ -238,10 +244,14 @@ permission. No new dependencies, no GPS, no extra scheduled syncs.
   existing `hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`,
   `hc2_pending_ack` and `daily_sync_state` row survives with no destructive
   fallback.
-- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (75 tests at 4.0.7;
-  69 before, 6 added): a 31-day/40,000-record HeartRate stream proving bounded
-  pages, incremental spool persistence, one-at-a-time page bodies, 40 pages,
-  40 receipts and unchanged window digest; per-type failure isolation
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (77 tests at 4.0.7;
+  69 before, 8 added): a 31-day/40,000-record HeartRate stream proving bounded
+  pages, incremental spool persistence, one-at-a-time page bodies and pending
+  replay (40 pages, 40 receipts, unchanged window digest); an interrupted
+  page-body persist (CancellationException mid-persist) cleaning partial pages
+  and re-reading the full window next sync; an incomplete persisted page scan
+  being dropped/re-read rather than counted complete or acked success;
+  per-type failure isolation
   (Throwable/NoData/permission-denied) with named `failed_types` reason; a
   dated worker request with one unreadable type producing a terminal partial
   ack; worker cancellation persisting a `worker_cancelled` ack; worker Error

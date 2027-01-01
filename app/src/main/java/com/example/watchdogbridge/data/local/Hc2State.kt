@@ -75,7 +75,7 @@ interface Hc2Dao {
     @Query("SELECT * FROM hc2_pending_unit ORDER BY createdAt, requestId")
     suspend fun allPending(): List<Hc2PendingUnit>
 
-    @Query("SELECT requestId, type, kind FROM hc2_pending_unit ORDER BY createdAt, requestId")
+    @Query("SELECT requestId, type, kind, windowKey, scan, pageNo, pageTotal FROM hc2_pending_unit ORDER BY createdAt, requestId")
     suspend fun allPendingMeta(): List<PendingUnitMeta>
 
     @Query("SELECT * FROM hc2_pending_unit WHERE requestId = :requestId")
@@ -92,6 +92,9 @@ interface Hc2Dao {
 
     @Query("DELETE FROM hc2_pending_unit WHERE requestId = :requestId")
     suspend fun deletePending(requestId: String)
+
+    @Query("DELETE FROM hc2_pending_unit WHERE scan = :scan")
+    suspend fun deletePendingForScan(scan: String)
 
     @Query("SELECT * FROM hc2_window_state WHERE `key` = :key")
     suspend fun window(key: String): Hc2WindowState?

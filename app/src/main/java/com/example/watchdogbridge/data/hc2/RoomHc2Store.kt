@@ -23,6 +23,8 @@ class RoomHc2Store(private val dao: Hc2Dao) : Hc2Store {
 
     override suspend fun deletePending(requestId: String) = dao.deletePending(requestId)
 
+    override suspend fun deletePendingForScan(scan: String) = dao.deletePendingForScan(scan)
+
     override suspend fun window(key: String): Hc2WindowState? = dao.window(key)
 
     override suspend fun putWindow(state: Hc2WindowState) = dao.putWindow(state)

@@ -80,6 +80,10 @@ data class PendingUnitMeta(
     val requestId: String,
     val type: String,
     val kind: String,
+    val windowKey: String,
+    val scan: String? = null,
+    val pageNo: Int? = null,
+    val pageTotal: Int? = null,
 )
 
 interface Hc2Backend {
@@ -133,6 +137,7 @@ interface Hc2Store {
     suspend fun hasPendingForType(type: String): Boolean
     suspend fun putPending(unit: Hc2PendingUnit)
     suspend fun deletePending(requestId: String)
+    suspend fun deletePendingForScan(scan: String)
     suspend fun window(key: String): com.example.watchdogbridge.data.local.Hc2WindowState?
     suspend fun putWindow(state: com.example.watchdogbridge.data.local.Hc2WindowState)
     suspend fun token(type: String): String?
