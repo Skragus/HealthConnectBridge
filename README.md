@@ -1,9 +1,10 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **4.0.9** (`versionCode 14`). See
+Current source version: **4.0.10** (`versionCode 15`). See
 [HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
-sync design, [ACTIVITY_COLLECTION.md](docs/ACTIVITY_COLLECTION.md) for the
+sync design, [docs/NUTRITION_EXPORT.md](docs/NUTRITION_EXPORT.md) for the
+opt-in meal export and weekly own-record readback comparison, [ACTIVITY_COLLECTION.md](docs/ACTIVITY_COLLECTION.md) for the
 opt-in Android activity history collector, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md)
 for the retired legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and
@@ -94,7 +95,7 @@ sync or its remote ack:
 - Refusing WRITE_NUTRITION leaves inbound sync working; Settings shows last
   export attempt, status, waiting/failed counts and permission state (never
   food names). Room 3 → 4 is additive with no destructive fallback. See
-  [HC2_SYNC.md](HC2_SYNC.md) 4.0.8 and [CONTRACT.md](CONTRACT.md) C13.
+  [docs/NUTRITION_EXPORT.md](docs/NUTRITION_EXPORT.md), [HC2_SYNC.md](HC2_SYNC.md) 4.0.8 and [CONTRACT.md](CONTRACT.md) C13.
 
 ## Opt-in Android activity history (4.0.9)
 
@@ -153,6 +154,44 @@ Accessibility access.
   listed in [docs/ACTIVITY_COLLECTION.md](docs/ACTIVITY_COLLECTION.md); the app
   keeps the spool safely while the route is unreachable. See
   [CONTRACT.md](CONTRACT.md) C14.
+
+## Weekly exported-meal comparison and export status (4.0.10)
+
+While **Export meals to Health Connect** is on, the same serialized
+`HealthConnectDailyWorker` runs a weekly own-record readback after inbound
+hc/2 sync and the export pass, at most once per 7 days (persisted gate; a run
+within 7 days makes no provider read or network call). While export is off
+there is no readback and no comparison network call.
+
+- **Own records only, last 30 UTC days, read-only.** Reads only `NutritionRecord`s
+  whose `clientRecordId` starts with `contextkernel:` or whose data origin is
+  this app, paged with `pageToken` and paced, and never writes/updates/deletes
+  Health Connect. It does not read meal names.
+- **`POST /api/hc-export/comparison`** (same root and `X-API-Key` /
+  `X-Source-ID: watchdogbridge` headers as export) carries `range_start`,
+  `range_end`, top-level `complete` and one day entry per covered UTC day with
+  `count`, calorie sum and `records` (`client_record_id`, optional
+  `hc_record_id`, `version`, optional `calories_kcal`). Bounds match the server
+  (≤62 days, ≤200 records/day, ≤2000 records/report, ≤1,000,000 bytes).
+- **Incomplete is never zero.** Missing `READ_NUTRITION`, provider failure,
+  partial paging or a repeated token reports `complete: false` at report and
+  day level with only the records actually read; ContextKernel creates missing
+  findings only where both are complete. Failed attempts are stamped for the
+  weekly gate, so retries wait for the next weekly window instead of looping.
+- **Isolated.** The pass has its own error boundary after inbound sync and the
+  export pass; readback, permission, rate-limit or network failures never
+  fail, delay or alter inbound sync, its remote ack or export.
+- **Reinstall index rebuild.** The readback rebuilds `hc2_exported_record` from
+  records present in Health Connect (HC id, client id, version) without
+  writing anything to Health Connect, keeps rows for unseen records, keys by
+  client id when no HC id is exposed, and prevents a duplicate write for a
+  record already rebuilt from readback.
+- **Settings status.** Shows last export (successful pass), waiting, failed,
+  `WRITE_NUTRITION`/`READ_NUTRITION` permission state and last comparison time
+  with complete/incomplete — local counts and states only, never food names.
+- Additive shared preferences only (no Room migration). See
+  [docs/NUTRITION_EXPORT.md](docs/NUTRITION_EXPORT.md) and
+  [CONTRACT.md](CONTRACT.md) C15.
 
 ## Architecture
 

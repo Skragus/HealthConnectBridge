@@ -234,8 +234,12 @@ class NutritionExportRunner(
             parsed.copy(clientRecordId = row.clientRecordId)
         }
         val existing = store.writtenRecordForClient(row.clientRecordId)
-        if (existing != null && existing.version == row.version && existing.contentHash == row.contentHash) {
+        if (existing != null && existing.version == row.version &&
+            (existing.contentHash == null || existing.contentHash == row.contentHash)
+        ) {
             // Identical record at the same version already written: never rewrite (no churn).
+            // A row rebuilt from readback after reinstall has no content hash yet; matching
+            // version is still proof the record exists in Health Connect (no doubles).
             val updated = row.copy(
                 state = "written",
                 hcRecordId = existing.hcRecordId,

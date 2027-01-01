@@ -302,6 +302,54 @@ class ContractInvariantsTest {
     }
 
     @Test
+    fun weeklyComparisonIsReadOnlyOptInAndHonestAboutIncompleteReads() {
+        val prefs = repoFile("app/src/main/java/com/example/watchdogbridge/data/PreferencesRepository.kt")
+        assertTrue("weekly comparison gate must be persisted", prefs.contains("KEY_COMPARISON_LAST_AT"))
+        assertTrue(prefs.contains("isComparisonDue"))
+        assertTrue("status line must show last export, waiting, failed and both permissions",
+            prefs.contains("last export:") && prefs.contains("write permission:") && prefs.contains("read permission:"))
+        assertTrue("comparison status line must show last comparison and completeness",
+            prefs.contains("comparisonStatusLine()") && prefs.contains("last comparison:") && prefs.contains("incomplete"))
+
+        val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
+        assertTrue(worker.contains("runComparisonPass("))
+        assertTrue("comparison is off unless export is opted in", worker.contains("if (!prefs.isExportEnabled())"))
+        assertTrue("comparison is gated to at most once per 7 days", worker.contains("if (!prefs.isComparisonDue(now))"))
+        assertTrue("comparison runs after the export pass", worker.indexOf("runExportPass(prefs, database)") < worker.indexOf("runComparisonPass(prefs, database)"))
+        assertFalse("comparison logs must not include record JSON", worker.contains("status.recordJson"))
+
+        val provider = repoFile("app/src/main/java/com/example/watchdogbridge/data/comparison/ComparisonProvider.kt")
+        assertTrue("readback must filter to own nutrition records", provider.contains("isOwnNutritionRecord"))
+        assertTrue("readback must page with pageToken", Regex("""pageToken\s*=\s*token""").containsMatchIn(provider))
+        assertFalse("comparison provider must be read-only toward Health Connect",
+            Regex("""\b(insertRecords|updateRecord|deleteRecords)\b""").containsMatchIn(provider))
+        val models = repoFile("app/src/main/java/com/example/watchdogbridge/data/comparison/ComparisonModels.kt")
+        assertTrue(models.contains("EXPORT_CLIENT_PREFIX"))
+        assertFalse("own record model must not carry a food name", models.contains("val name"))
+
+        val report = repoFile("app/src/main/java/com/example/watchdogbridge/data/comparison/ComparisonReport.kt")
+        assertTrue(report.contains("COMPARISON_MAX_RECORDS_PER_DAY") && report.contains("COMPARISON_MAX_RECORDS_TOTAL"))
+        assertTrue(report.contains("\"client_record_id\"") && report.contains("\"hc_record_id\"") &&
+            report.contains("\"version\"") && report.contains("\"calories_kcal\"") && report.contains("\"complete\""))
+        assertFalse("comparison report must never include a food name field", report.contains("\"name\""))
+        val runner = repoFile("app/src/main/java/com/example/watchdogbridge/data/comparison/ComparisonRunner.kt")
+        assertTrue("comparison covers the 30-day inclusive UTC window", runner.contains("COMPARISON_RANGE_DAYS - 1L") && runner.contains("rangeEnd.plusDays(1)"))
+        assertTrue("comparison never retries in a tight loop: one send per run", Regex("""sendComparison\(body\)""").containsMatchIn(runner))
+
+        val api = repoFile("app/src/main/java/com/example/watchdogbridge/data/export/ExportApi.kt")
+        assertTrue(api.contains("api/hc-export/comparison"))
+        assertTrue(api.contains("COMPARISON_MAX_BYTES"))
+        assertFalse("export transport must not log payloads or food names", api.contains("Log."))
+
+        val ui = repoFile("app/src/main/java/com/example/watchdogbridge/MainActivity.kt")
+        assertTrue("Settings shows export and comparison state", ui.contains("exportStatusLine()") && ui.contains("comparisonStatusLine()"))
+        val contractDoc = repoFile("docs/NUTRITION_EXPORT.md")
+        assertTrue(contractDoc.contains("api/hc-export/comparison"))
+        assertTrue(contractDoc.contains("incomplete"))
+        assertTrue(contractDoc.contains("No food names"))
+    }
+
+    @Test
     fun workflowGatesSigningSecretsBehindVersionTagPush() {
         val steps = workflowSteps()
         val secretSteps = steps.filter { it.contains("secrets.ANDROID_") }

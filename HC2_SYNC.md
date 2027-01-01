@@ -345,3 +345,73 @@ new dependencies, no GPS, no extra scheduled syncs.
   Samsung Health check (add/edit/delete) and granting `WRITE_NUTRITION` on the
   phone remain owner/device residuals; the live ingest `nutrition_export`
   domain grant is also an owner step.
+
+## 4.0.10 — weekly own-record readback comparison and export status
+
+Version 4.0.10 (`versionCode 15`). In-place signed update of
+`com.example.watchdogbridge`, same signing key, same package. Adds
+`android.permission.health.READ_NUTRITION` for the readback (requested through
+the existing Health Connect permission flow); refusing it leaves inbound sync
+and export working. No new dependencies, no Room migration (additive shared
+preferences only), no extra scheduled syncs. See
+[docs/NUTRITION_EXPORT.md](docs/NUTRITION_EXPORT.md) and C15.
+
+- **Opt-in weekly readback.** While **Export meals to Health Connect** is on,
+  the same serialized `HealthConnectDailyWorker` runs the comparison after
+  inbound hc/2 sync and the export pass, at most once per 7 days. The gate is
+  the persisted `comparison_last_at` preference; a run within 7 days makes no
+  provider read and no comparison network call, and while export is off there
+  is no readback or comparison call. The attempt timestamp is written before
+  the read so a missing permission, read failure or network error retries on
+  the next weekly window instead of looping. It runs even when nothing was
+  queued for export that day.
+- **Own records, last 30 UTC days, read-only.** `HealthConnectComparisonBackend`
+  reads only `NutritionRecord`s whose `clientRecordId` starts with
+  `contextkernel:` or whose `dataOrigin.packageName` is this app, for `range_end
+  = UTC today` and `range_start = 29 days earlier` (inclusive), paged with
+  `pageToken`, paced at 800 ms per page and bounded (100 pages); meal names are
+  never read. A repeated page token, page-bound stop, provider failure,
+  `SecurityException` or missing `READ_NUTRITION` produces an incomplete result.
+  The provider boundary exposes no insert, update or delete call.
+- **Report contract.** One `POST /api/hc-export/comparison` per weekly run
+  (same `BuildConfig.BASE_URL` root, `X-API-Key`, `X-Source-ID: watchdogbridge`)
+  with `{range_start, range_end, complete, days:[{day, complete, count,
+  calories_kcal, records:[{client_record_id, hc_record_id, version,
+  calories_kcal}]}]}`. Days are unique, ascending and inside the range (30
+  covered days); unknown calories are omitted (day sum null when incomplete or
+  any record calories unknown, never zero); `hc_record_id` is omitted when the
+  provider exposes none. Each day is capped at 200 records and the report at
+  2,000 records / 1,000,000 bytes; caps, unplaceable records or an invalid own
+  record (not `contextkernel:<uuid>` or non-positive version) mark that day and
+  the report incomplete rather than sending an invalid body. `complete=false`
+  is reported at report and affected-day level for denied/failed/partial reads
+  and is never converted to zero or absent. Status classification mirrors the
+  export endpoints (`200` accepted, `401` auth, `403` permission, `429` rate
+  limit, `400`/`413`/`422` permanent, `5xx`/network retry).
+- **Isolation.** The pass has its own `try`/`catch` (rethrowing cancellation
+  only) after the export pass in the serialized worker; readback, report,
+  permission, rate-limit or network failures never fail, delay or alter inbound
+  sync, its remote ack or the export pass. Logs carry counts/state only.
+- **Reinstall index rebuild and dedupe.** The readback rebuilds
+  `hc2_exported_record` from the records Health Connect still has without
+  writing any record: unseen rows stay, an existing row for the same Health
+  Connect id keeps its `contentHash`/`writtenAt`, a record without a provider
+  id is keyed by client record id (so the own-deletion filter recognises it),
+  and the rebuild is idempotent. A pending export item whose version matches a
+  rebuilt row is treated as already written (no duplicate Health Connect write).
+- **Settings status.** Shows last successful export time, waiting count,
+  failed count, `WRITE_NUTRITION` and `READ_NUTRITION` permission state, and
+  last comparison time with complete/incomplete. Labels and counts only — no
+  food names in logs, status lines, receipts, bodies or errors.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (170 tests at 4.0.10;
+  154 before, 16 added): own-record filter (foreign client ids and foreign
+  package origins excluded), provider paging/repeated-token/partial-failure/
+  missing-permission incompleteness, complete report shape against the server
+  contract, incomplete never zero, permission-missing and provider-exception
+  isolation, day/total bounds and invalid-record handling, transport status
+  classification without retry loops, weekly gate/status lines, reinstall index
+  rebuild with zero Health Connect writes and preserved dedupe, worker weekly
+  gating/off/ordering/failure isolation, Settings status without food names,
+  and contract source guards. Granting `READ_NUTRITION` (and `WRITE_NUTRITION`)
+  on the phone, the live ingest `nutrition_export` domain grant and the first
+  live comparison report remain owner/device residuals.

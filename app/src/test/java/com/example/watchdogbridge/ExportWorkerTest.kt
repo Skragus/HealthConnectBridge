@@ -8,6 +8,13 @@ import androidx.work.ListenableWorker
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.watchdogbridge.data.PreferencesRepository
+import com.example.watchdogbridge.data.comparison.ComparisonProvider
+import com.example.watchdogbridge.data.comparison.ComparisonSendResult
+import com.example.watchdogbridge.data.comparison.ComparisonTransport
+import com.example.watchdogbridge.data.comparison.NutritionComparisonRunner
+import com.example.watchdogbridge.data.comparison.OwnNutritionRead
+import com.example.watchdogbridge.data.comparison.OwnNutritionRecord
+import com.example.watchdogbridge.data.comparison.RoomComparisonStore
 import com.example.watchdogbridge.data.export.ExportDeleteOutcome
 import com.example.watchdogbridge.data.export.ExportErrorClassifier
 import com.example.watchdogbridge.data.export.ExportPendingItem
@@ -152,11 +159,45 @@ class ExportWorkerTest {
             ReceiptSendResult.Accepted
     }
 
+    private class FakeComparisonProvider(private val events: MutableList<String>) : ComparisonProvider {
+        var permission = true
+        var records: List<OwnNutritionRecord> = emptyList()
+        var complete = true
+        var reads = 0
+        override suspend fun hasReadPermission(): Boolean = permission
+        override suspend fun readOwnNutrition(start: Instant, end: Instant): OwnNutritionRead {
+            reads++
+            events.add("comparisonRead")
+            return OwnNutritionRead(records, complete)
+        }
+    }
+
+    private class FakeComparisonTransport(private val events: MutableList<String>) : ComparisonTransport {
+        var calls = 0
+        override suspend fun sendComparison(body: String): ComparisonSendResult {
+            calls++
+            events.add("comparisonSend")
+            return ComparisonSendResult.Accepted
+        }
+    }
+
+    private fun useFakeComparison(events: MutableList<String>): Pair<FakeComparisonProvider, FakeComparisonTransport> {
+        val provider = FakeComparisonProvider(events)
+        val transport = FakeComparisonTransport(events)
+        HealthConnectDailyWorker.comparisonRunnerFactory = { _, _, db ->
+            NutritionComparisonRunner(transport, provider, RoomComparisonStore(db))
+        }
+        return provider to transport
+    }
+
     private fun resetWorkerSeams() {
         HealthConnectDailyWorker.databaseProvider = { AppDatabase.getDatabase(it) }
         HealthConnectDailyWorker.hc2RunnerFactory = { ctx, prefs, db -> Hc2SyncRunner(ctx, prefs, db) }
         HealthConnectDailyWorker.exportRunnerFactory = { ctx, prefs, db ->
             NutritionExportRunner.defaultRunner(ctx, prefs, db)
+        }
+        HealthConnectDailyWorker.comparisonRunnerFactory = { ctx, prefs, db ->
+            NutritionComparisonRunner.defaultRunner(ctx, prefs, db)
         }
     }
 
@@ -265,6 +306,7 @@ class ExportWorkerTest {
                 exportProvider,
             )
         }
+        useFakeComparison(events)
         try {
             val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
                 .setInputData(WorkerUtil.remoteInput(request()))
@@ -309,6 +351,7 @@ class ExportWorkerTest {
         HealthConnectDailyWorker.exportRunnerFactory = { ctx, p, db ->
             NutritionExportRunner(RoomExportStore(db), exportTransport, exportProvider)
         }
+        useFakeComparison(events)
         try {
             val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
                 .setInputData(WorkerUtil.remoteInput(request()))
@@ -357,6 +400,7 @@ class ExportWorkerTest {
         HealthConnectDailyWorker.exportRunnerFactory = { ctx, p, db ->
             NutritionExportRunner(RoomExportStore(db), exportTransport, exportProvider)
         }
+        useFakeComparison(events)
         try {
             val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
                 .setInputData(WorkerUtil.remoteInput(request()))

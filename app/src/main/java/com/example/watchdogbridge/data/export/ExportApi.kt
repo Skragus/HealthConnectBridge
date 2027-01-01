@@ -1,5 +1,9 @@
 package com.example.watchdogbridge.data.export
 
+import com.example.watchdogbridge.data.comparison.COMPARISON_MAX_BYTES
+import com.example.watchdogbridge.data.comparison.ComparisonHttpClassifier
+import com.example.watchdogbridge.data.comparison.ComparisonSendResult
+import com.example.watchdogbridge.data.comparison.ComparisonTransport
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +29,7 @@ interface ExportTransport {
 class HttpExportTransport(
     baseUrl: String,
     private val apiKey: () -> String,
-) : ExportTransport {
+) : ExportTransport, ComparisonTransport {
     private val root = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -165,6 +169,21 @@ class HttpExportTransport(
             in 500..599 -> ReceiptSendResult.Retry
             else -> ReceiptSendResult.Permanent(reply.status)
         }
+    }
+
+    /** Weekly own-record comparison report; same headers/root and error classification. */
+    override suspend fun sendComparison(body: String): ComparisonSendResult = withContext(Dispatchers.IO) {
+        if (body.toByteArray(Charsets.UTF_8).size > COMPARISON_MAX_BYTES) {
+            return@withContext ComparisonSendResult.Permanent(413)
+        }
+        val reply = try {
+            call(root + "api/hc-export/comparison", body)
+        } catch (_: IOException) {
+            return@withContext ComparisonSendResult.Retry
+        } catch (_: Exception) {
+            return@withContext ComparisonSendResult.Retry
+        }
+        ComparisonHttpClassifier.classify(reply.status)
     }
 
     companion object {

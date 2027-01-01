@@ -87,6 +87,8 @@ class RoomExportStore(private val database: AppDatabase) : ExportStore {
         val owned = mutableSetOf<String>()
         for (chunk in ids.distinct().chunked(500)) {
             owned.addAll(dao.ownedRecordIds(chunk))
+            // Rebuilt rows may key by client record id when the provider exposes no hc id.
+            owned.addAll(dao.ownedClientRecordIds(chunk))
         }
         return owned
     }
