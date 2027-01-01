@@ -1,7 +1,7 @@
 # HealthConnectBridge / WatchdogBridge
 
 **Android Health Connect → ContextKernel historical sync bridge**  
-Current source version: **4.0.6** (`versionCode 11`). See
+Current source version: **4.0.7** (`versionCode 12`). See
 [HC2_SYNC.md](HC2_SYNC.md) for the hc/2 per-type sync and remote-triggered
 sync design, [HISTORICAL_SYNC.md](HISTORICAL_SYNC.md) for the retired legacy path and
 [RELEASE_AND_RECOVERY.md](RELEASE_AND_RECOVERY.md) for signing, release and
@@ -48,6 +48,15 @@ nutrition/weight/steps interpretation.
 - **Paginated reads are explicit.** The hc/2 backend pages every provider read
   and retains per-type completeness and bounded failure states. Failed or empty
   reads never advance a window digest.
+- **Dense history is bounded and per-type isolated (4.0.7).** Provider pages
+  are streamed and durably spooled one 1,000-record page at a time, page bodies
+  are persisted one at a time before sending, and a 31-day window with 40,000+
+  heart-rate records no longer materialises all records or all page bodies in
+  heap. An unreadable requested type is reported failed while other requested
+  types complete, and the terminal remote ack names the failing types
+  (`failed_types=Type:count,...`); worker Errors/cancellations persist a
+  terminal ack instead of leaving the request unacked. See [HC2_SYNC.md](HC2_SYNC.md)
+  4.0.7.
 - **Existing local identity is preserved across an in-place upgrade.** The app
   keeps the previous `device_id`, preferences (including the preserved,
   legacy-unused `api_key`), hc/2 settings and Room storage.

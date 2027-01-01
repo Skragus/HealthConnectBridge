@@ -121,6 +121,7 @@ class Hc2SyncRunner(
             merged: SyncReport,
             range: RemoteRangeOutcome?,
         ): RemoteAckPayload {
+            val failedTypes = merged.failedTypesReason()
             val status: String
             val blocking: String?
             if (range == null) {
@@ -128,20 +129,19 @@ class Hc2SyncRunner(
                 blocking = if (status == "succeeded") {
                     null
                 } else {
-                    merged.blockingReason ?: when {
+                    merged.blockingReason ?: failedTypes ?: when {
                         merged.authRejected -> "authorization_rejected"
-                        (merged.counts["failed"] ?: 0) > 0 -> "units_failed"
+                        (merged.counts["failed"] ?: 0) + (merged.counts["partial"] ?: 0) > 0 -> "units_failed"
                         else -> "sync_incomplete"
                     }
                 }
             } else {
-                val failedUnits = (merged.counts["failed"] ?: 0) + (merged.counts["partial"] ?: 0)
                 val allReceipts = (range.receipts + merged.receipts).distinct()
                 blocking = when {
                     merged.authRejected -> "authorization_rejected"
                     merged.blockingReason != null -> merged.blockingReason
+                    failedTypes != null -> failedTypes
                     !range.complete -> "sync_incomplete"
-                    failedUnits > 0 -> "units_failed"
                     allReceipts.isEmpty() -> "no_receipts"
                     else -> null
                 }
@@ -295,8 +295,12 @@ class Hc2SyncRunner(
         return RunResult(reports, needsRetry, reports.any { it.authRejected })
     }
 
-    /** Report the claimed remote request outcome; persists the ACK before sending. */
-    suspend fun reportRemote(
+    /**
+     * Persist a durable remote-sync result ack without sending it. Used by
+     * [reportRemote] before its flush and by the worker when a run is cancelled
+     * or dies with an Error so the claimed request is never left unacked.
+     */
+    suspend fun persistRemoteAck(
         requestId: String,
         claimToken: String,
         merged: SyncReport,
@@ -311,6 +315,16 @@ class Hc2SyncRunner(
                 createdAt = System.currentTimeMillis(),
             )
         )
+    }
+
+    /** Report the claimed remote request outcome; persists the ACK before sending. */
+    suspend fun reportRemote(
+        requestId: String,
+        claimToken: String,
+        merged: SyncReport,
+        range: RemoteRangeOutcome? = null,
+    ) {
+        persistRemoteAck(requestId, claimToken, merged, range)
         // Resume progress is cleared by flushPendingAcks only when this ack is
         // actually accepted; Retry or a 409 claim_conflict keeps it for re-claim.
         flushPendingAcks()

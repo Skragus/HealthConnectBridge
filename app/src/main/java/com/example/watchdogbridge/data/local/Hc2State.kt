@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import com.example.watchdogbridge.data.hc2.PendingUnitMeta
 
 /** One spooled hc/2 request persisted before any network send, replayed verbatim. */
 @Entity(tableName = "hc2_pending_unit")
@@ -57,13 +58,34 @@ data class Hc2PendingAck(
     val attempts: Int = 0
 )
 
+/** Transient raw provider page spool for bounded multi-page reads (never sent directly). */
+@Entity(tableName = "hc2_read_spool")
+data class Hc2SpoolPage(
+    @PrimaryKey val id: String,
+    val scan: String,
+    val pageNo: Int,
+    val type: String,
+    val recordsJson: String,
+    val recordCount: Int,
+    val createdAt: Long
+)
+
 @Dao
 interface Hc2Dao {
     @Query("SELECT * FROM hc2_pending_unit ORDER BY createdAt, requestId")
     suspend fun allPending(): List<Hc2PendingUnit>
 
+    @Query("SELECT requestId, type, kind FROM hc2_pending_unit ORDER BY createdAt, requestId")
+    suspend fun allPendingMeta(): List<PendingUnitMeta>
+
+    @Query("SELECT * FROM hc2_pending_unit WHERE requestId = :requestId")
+    suspend fun pending(requestId: String): Hc2PendingUnit?
+
     @Query("SELECT * FROM hc2_pending_unit WHERE type = :type ORDER BY createdAt, requestId")
     suspend fun pendingForType(type: String): List<Hc2PendingUnit>
+
+    @Query("SELECT COUNT(*) FROM hc2_pending_unit WHERE type = :type")
+    suspend fun pendingCountForType(type: String): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putPending(unit: Hc2PendingUnit)
@@ -94,4 +116,22 @@ interface Hc2Dao {
 
     @Query("DELETE FROM hc2_pending_ack WHERE requestId = :requestId")
     suspend fun deleteAck(requestId: String)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putSpoolPage(page: Hc2SpoolPage)
+
+    @Query("SELECT COUNT(*) FROM hc2_read_spool WHERE scan = :scan")
+    suspend fun spoolPageCount(scan: String): Int
+
+    @Query("SELECT * FROM hc2_read_spool WHERE scan = :scan AND pageNo = :pageNo")
+    suspend fun spoolPage(scan: String, pageNo: Int): Hc2SpoolPage?
+
+    @Query("DELETE FROM hc2_read_spool WHERE scan = :scan AND pageNo = :pageNo")
+    suspend fun deleteSpoolPage(scan: String, pageNo: Int)
+
+    @Query("DELETE FROM hc2_read_spool WHERE scan = :scan")
+    suspend fun deleteSpool(scan: String)
+
+    @Query("DELETE FROM hc2_read_spool")
+    suspend fun clearSpool()
 }

@@ -8,11 +8,14 @@ import com.example.watchdogbridge.data.hc2.Hc2Json
 import com.example.watchdogbridge.data.hc2.Hc2Store
 import com.example.watchdogbridge.data.hc2.Hc2SyncEngine
 import com.example.watchdogbridge.data.hc2.Hc2Transport
+import com.example.watchdogbridge.data.hc2.PendingUnitMeta
 import com.example.watchdogbridge.data.hc2.SendResult
 import com.example.watchdogbridge.data.hc2.TypeRead
 import com.example.watchdogbridge.data.hc2.Window
 import com.example.watchdogbridge.data.local.Hc2PendingUnit
+import com.example.watchdogbridge.data.local.Hc2SpoolPage
 import com.example.watchdogbridge.data.local.Hc2WindowState
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -43,10 +46,20 @@ class Hc2EngineTest {
         val pending = linkedMapOf<String, Hc2PendingUnit>()
         val windows = mutableMapOf<String, Hc2WindowState>()
         val tokens = mutableMapOf<String, String>()
-        override suspend fun allPending(): List<Hc2PendingUnit> =
+        val spool = linkedMapOf<String, Hc2SpoolPage>()
+        val spoolEvents = mutableListOf<String>()
+        var allPendingCalls = 0
+        override suspend fun allPending(): List<Hc2PendingUnit> {
+            allPendingCalls++
+            return pending.values.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
+        }
+        override suspend fun allPendingMeta(): List<PendingUnitMeta> =
             pending.values.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
+                .map { PendingUnitMeta(it.requestId, it.type, it.kind) }
+        override suspend fun pending(requestId: String) = pending[requestId]
         override suspend fun pendingForType(type: String) =
             pending.values.filter { it.type == type }.sortedWith(compareBy({ it.createdAt }, { it.requestId }))
+        override suspend fun hasPendingForType(type: String) = pending.values.any { it.type == type }
         override suspend fun putPending(unit: Hc2PendingUnit) { pending[unit.requestId] = unit }
         override suspend fun deletePending(requestId: String) { pending.remove(requestId) }
         override suspend fun window(key: String) = windows[key]
@@ -54,6 +67,23 @@ class Hc2EngineTest {
         override suspend fun token(type: String) = tokens[type]
         override suspend fun putToken(type: String, token: String, updatedAt: Long) { tokens[type] = token }
         override suspend fun deleteToken(type: String) { tokens.remove(type) }
+        override suspend fun putSpoolPage(page: Hc2SpoolPage) {
+            spool[page.id] = page
+            spoolEvents.add("put:${page.scan}:${page.pageNo}")
+        }
+        override suspend fun spoolPageCount(scan: String) = spool.values.count { it.scan == scan }
+        override suspend fun spoolPage(scan: String, pageNo: Int): Hc2SpoolPage? {
+            spoolEvents.add("get:$scan:$pageNo")
+            return spool["$scan:$pageNo"]
+        }
+        override suspend fun deleteSpoolPage(scan: String, pageNo: Int) {
+            spool.remove("$scan:$pageNo")
+            spoolEvents.add("delete:$scan:$pageNo")
+        }
+        override suspend fun deleteSpool(scan: String) {
+            spool.values.filter { it.scan == scan }.forEach { spool.remove(it.id) }
+        }
+        override suspend fun clearSpool() { spool.clear() }
     }
 
     private class FakeBackend(
@@ -62,13 +92,21 @@ class Hc2EngineTest {
         var aggregates: MutableMap<String, AggregateRead> = mutableMapOf(),
         var tokenValue: String? = "t-1",
         var drain: (String, String) -> ChangesDrain = { _, token -> ChangesDrain(emptyList(), emptyList(), "$token-next", false) },
+        var throwType: String? = null,
+        var throwError: Throwable? = null,
     ) : Hc2Backend {
         val events = mutableListOf<String>()
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         override suspend fun grantedPermissions() = granted
-        override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+        override suspend fun readRecordsBounded(
+            type: String,
+            start: Instant,
+            end: Instant,
+            onPage: suspend (List<JsonElement>) -> Unit,
+        ): TypeRead {
             events.add("read:$type")
+            if (type == throwType) throw throwError ?: OutOfMemoryError("boom")
             return reads[type] ?: TypeRead.Complete(emptyList())
         }
         override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead =
@@ -116,9 +154,9 @@ class Hc2EngineTest {
     }
 
     private fun engine(
-        backend: FakeBackend,
+        backend: Hc2Backend,
         store: MemoryStore,
-        transport: FakeTransport,
+        transport: Hc2Transport,
         ids: Iterator<String>,
     ): Hc2SyncEngine = Hc2SyncEngine(
         backend = backend,
@@ -559,5 +597,211 @@ class Hc2EngineTest {
         assertEquals(firstBody, transport.sent.last())
         assertEquals(pending.requestId, JsonParser.parseString(transport.sent.last()).asJsonObject.get("request_id").asString)
         assertTrue(store.pending.isEmpty())
+    }
+
+    private inner class StreamingHeartRateBackend(
+        private val store: MemoryStore,
+        private val totalRecords: Int = 40_000,
+        private val pageSize: Int = 1000,
+    ) : Hc2Backend {
+        override val deviceId = "phone-1"
+        override val epoch = "store-A"
+        var maxRecordsPerCallback = 0
+        var pagesEmitted = 0
+        var spooledBeforeNextRead = true
+        override suspend fun grantedPermissions(): Set<String> =
+            setOf("android.permission.health.READ_HEART_RATE")
+        override suspend fun readRecordsBounded(
+            type: String,
+            start: Instant,
+            end: Instant,
+            onPage: suspend (List<JsonElement>) -> Unit,
+        ): TypeRead {
+            require(type == "HeartRateRecord")
+            var emitted = 0
+            while (emitted < totalRecords) {
+                if (pagesEmitted > 0) {
+                    // Every earlier page must already be durably spooled before the next read.
+                    if (store.spoolPageCount("any") < 0 || store.spool.size < pagesEmitted) {
+                        spooledBeforeNextRead = false
+                    }
+                }
+                val size = minOf(pageSize, totalRecords - emitted)
+                val page = ArrayList<JsonElement>(size)
+                for (index in emitted until emitted + size) {
+                    page.add(heartRateRecord(index))
+                }
+                maxRecordsPerCallback = maxOf(maxRecordsPerCallback, page.size)
+                pagesEmitted++
+                onPage(page)
+                if (store.spool.size < pagesEmitted) spooledBeforeNextRead = false
+                emitted += size
+            }
+            return TypeRead.Streamed(recordCount = totalRecords, pageCount = pagesEmitted)
+        }
+        override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead = AggregateRead.Value(0)
+        override suspend fun changesToken(type: String): String? = null
+        override suspend fun drainChanges(type: String, token: String): ChangesDrain =
+            ChangesDrain(emptyList(), emptyList(), token, false)
+    }
+
+    private fun heartRateRecord(index: Int): JsonElement = JsonObject().apply {
+        add("metadata", JsonObject().apply { addProperty("id", "hr-%05d".format(index)) })
+        addProperty("bpm", 60 + (index % 40))
+    }
+
+    @Test
+    fun denseThirtyOneDayHeartRateWindowIsReadStoredAndSentInBoundedMemory() = runBlocking {
+        val store = MemoryStore()
+        val backend = StreamingHeartRateBackend(store)
+        val longWindow = Window(
+            Instant.parse("2026-11-07T00:00:00Z"),
+            Instant.parse("2026-12-08T00:00:00Z"),
+        )
+        val windowKey = "HeartRateRecord|${longWindow.startIso}|${longWindow.endIso}"
+        val expectedDigest: String
+        val pageSummaries = mutableListOf<Triple<Int, Int, Int>>() // number, total, recordCount
+        val scans = mutableSetOf<String>()
+        val requestIds = mutableSetOf<String>()
+        var pendingAtFirstSend = -1
+        var maxRecordsInSentPage = 0
+        var sends = 0
+        val recordHashes = mutableListOf<String>()
+        val recordIds = mutableSetOf<String>()
+
+        val transport = object : Hc2Transport {
+            override suspend fun sendUnit(canonicalBody: String): SendResult {
+                if (pendingAtFirstSend < 0) pendingAtFirstSend = store.pending.size
+                sends++
+                val obj = JsonParser.parseString(canonicalBody).asJsonObject
+                assertEquals("HeartRateRecord", obj.get("type").asString)
+                val page = obj.getAsJsonObject("page")
+                val number = page.get("number").asInt
+                val total = page.get("total").asInt
+                scans.add(page.get("scan").asString)
+                requestIds.add(obj.get("request_id").asString)
+                val records = obj.getAsJsonArray("records")
+                maxRecordsInSentPage = maxOf(maxRecordsInSentPage, records.size())
+                pageSummaries.add(Triple(number, total, records.size()))
+                records.forEach { record ->
+                    recordIds.add(Hc2Json.recordId(record))
+                    recordHashes.add(CanonicalJson.sha256Hex(CanonicalJson.canonical(record)))
+                }
+                val digest = if (number == total) {
+                    val array = JsonArray()
+                    recordHashes.sorted().forEach { array.add(it) }
+                    CanonicalJson.sha256Hex(CanonicalJson.canonical(array))
+                } else {
+                    null
+                }
+                return SendResult.Accepted(
+                    receipt = "hr-receipt-$number",
+                    state = "page",
+                    digest = digest,
+                    counts = mapOf("stored" to records.size()),
+                    projection = "capture_only",
+                )
+            }
+        }
+
+        val report = engine(backend, store, transport, ids()).sync(
+            longWindow, listOf("HeartRateRecord"), emptyList()
+        )
+
+        // Bounded read: provider pages were 1000 records each and durably spooled
+        // (one at a time) before the next provider read; replay never loaded all bodies.
+        assertEquals(1000, backend.maxRecordsPerCallback)
+        assertEquals(40, backend.pagesEmitted)
+        assertTrue("each page must be spooled before the next read", backend.spooledBeforeNextRead)
+        assertEquals(0, store.allPendingCalls)
+
+        // 40 page units persisted in Room before the first send, built one spool page at a time.
+        assertEquals(40, pendingAtFirstSend)
+        assertEquals(40, sends)
+        assertEquals(40, pageSummaries.size)
+        assertEquals(1000, maxRecordsInSentPage)
+        assertEquals((1..40).toList(), pageSummaries.map { it.first })
+        assertTrue(pageSummaries.all { it.second == 40 })
+        assertEquals(40_000, pageSummaries.sumOf { it.third })
+        assertEquals(1, scans.size)
+        assertEquals(40, requestIds.size)
+        assertEquals(40_000, recordIds.size)
+        assertEquals(40_000, recordHashes.size)
+
+        // Spool page bodies were materialised strictly one at a time: each get is
+        // followed by its delete before the next get.
+        val readsAndDeletes = store.spoolEvents.filter { it.startsWith("get:") || it.startsWith("delete:") }
+        assertEquals(80, readsAndDeletes.size)
+        for (index in readsAndDeletes.indices step 2) {
+            val get = readsAndDeletes[index]
+            val delete = readsAndDeletes[index + 1]
+            assertEquals("get:", get.take(4))
+            assertEquals("delete:" + get.removePrefix("get:"), delete)
+        }
+
+        // Digest behaviour unchanged: the server digest from the last page is the
+        // window-digest of all 40,000 records and is stored on the window state.
+        expectedDigest = CanonicalJson.sha256Hex(
+            CanonicalJson.canonical(
+                JsonArray().apply { recordHashes.sorted().forEach { add(it) } }
+            )
+        )
+        assertEquals(expectedDigest, store.windows[windowKey]?.lastGoodDigest)
+        assertEquals("succeeded", report.overallStatus())
+        assertEquals(40, report.counts["complete"])
+        assertEquals(40, report.receipts.size)
+        assertTrue(store.pending.isEmpty())
+        assertTrue(store.spool.isEmpty())
+    }
+
+    @Test
+    fun unreadableTypeIsReportedFailedWhileOtherTypesComplete() = runBlocking {
+        val modes = listOf("throw", "failed", "permission_denied")
+        for (mode in modes) {
+            val store = MemoryStore()
+            val backend = FakeBackend(
+                granted = setOf(
+                    "android.permission.health.READ_SLEEP",
+                    "android.permission.health.READ_NUTRITION",
+                ),
+                reads = mutableMapOf(
+                    "SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord)),
+                    "NutritionRecord" to TypeRead.NoData(
+                        if (mode == "permission_denied") "permission_denied" else "failed"
+                    ),
+                ),
+                throwType = if (mode == "throw") "NutritionRecord" else null,
+                throwError = OutOfMemoryError("oom"),
+            )
+            val transport = FakeTransport()
+            val report = engine(backend, store, transport, ids()).sync(
+                window, listOf("SleepSessionRecord", "NutritionRecord"), emptyList()
+            )
+
+            assertTrue(
+                "$mode: the other requested type must still finish",
+                report.units.any { it.type == "SleepSessionRecord" && it.state == "complete" },
+            )
+            assertTrue(
+                "$mode: failing type must be reported failed",
+                report.units.any {
+                    it.type == "NutritionRecord" &&
+                        it.state == if (mode == "permission_denied") "permission_denied" else "failed"
+                },
+            )
+            assertEquals("failed_types=NutritionRecord:1", report.failedTypesReason())
+            assertEquals("partial", report.overallStatus())
+            assertNull(
+                "$mode: a failed read must never advance the last-good digest",
+                store.windows["NutritionRecord|${window.startIso}|${window.endIso}"]?.lastGoodDigest,
+            )
+            val nutritionBody = transport.sent
+                .map { JsonParser.parseString(it).asJsonObject }
+                .first { it.get("type").asString == "NutritionRecord" }
+            assertFalse("$mode: failure must not carry records/zero/deletes", nutritionBody.has("records"))
+            assertNotEquals("complete", nutritionBody.get("state").asString)
+            assertTrue("$mode: no pending work must remain", store.pending.isEmpty())
+            assertEquals("$mode: no spool must remain", 0, store.spool.size)
+        }
     }
 }

@@ -26,7 +26,6 @@ import androidx.health.connect.client.records.HydrationRecord
 import androidx.health.connect.client.records.LeanBodyMassRecord
 import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.OxygenSaturationRecord
-import androidx.health.connect.client.records.Record
 import androidx.health.connect.client.records.RespiratoryRateRecord
 import androidx.health.connect.client.records.RestingHeartRateRecord
 import androidx.health.connect.client.records.SleepSessionRecord
@@ -125,7 +124,18 @@ class HealthConnectHc2Backend(
         return value
     }
 
-    override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+    /**
+     * Bounded provider read: at most one 1,000-record provider page is held (and
+     * handed to [onPage] for durable spooling) before the next page token is
+     * fetched. Single-page reads stay on the existing Complete path; multi-page
+     * reads never accumulate the whole window in memory.
+     */
+    override suspend fun readRecordsBounded(
+        type: String,
+        start: Instant,
+        end: Instant,
+        onPage: suspend (List<JsonElement>) -> Unit,
+    ): TypeRead {
         val kclass = recordTypes[type] ?: return TypeRead.NoData("unavailable")
         val granted = grantedPermissions()
         val permission = Hc2SyncEngine.readPermission(type)
@@ -137,9 +147,11 @@ class HealthConnectHc2Backend(
         var attempt = 0
         while (true) {
             attempt++
-            val collected = mutableListOf<Record>()
             val seenTokens = mutableSetOf<String>()
             var token: String? = null
+            var emittedPages = 0
+            var emittedRecords = 0
+            var lastPageElements: List<JsonElement>? = null
             try {
                 do {
                     pace(800)
@@ -151,14 +163,23 @@ class HealthConnectHc2Backend(
                             pageToken = token,
                         )
                     )
-                    collected.addAll(response.records)
+                    val elements = response.records
+                        .map { Hc2Json.recordTree(it) }
+                        .sortedBy { Hc2Json.recordId(it) }
+                    lastPageElements = elements
                     token = response.pageToken?.takeIf { it.isNotBlank() }
                     if (token != null && !seenTokens.add(token)) {
                         throw IllegalStateException("repeated page token")
                     }
+                    if (emittedPages == 0 && token == null) {
+                        return TypeRead.Complete(elements)
+                    }
+                    onPage(elements)
+                    lastPageElements = null
+                    emittedPages++
+                    emittedRecords += elements.size
                 } while (token != null)
-                val elements = collected.sortedBy { it.metadata.id }.map { Hc2Json.recordTree(it) }
-                return TypeRead.Complete(elements)
+                return TypeRead.Streamed(recordCount = emittedRecords, pageCount = emittedPages)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: SecurityException) {
@@ -166,16 +187,18 @@ class HealthConnectHc2Backend(
             } catch (error: UnsupportedOperationException) {
                 return TypeRead.NoData("unavailable")
             } catch (error: Exception) {
-                if (attempt == 1 && isQuota(error)) {
+                if (attempt == 1 && isQuota(error) && emittedRecords == 0) {
                     // Provider read quota: wait once for the window to recover.
                     delay(40_000)
                     continue
                 }
                 Log.w(tag, "read failed type=$type error=${error.javaClass.simpleName}")
-                if (collected.isNotEmpty()) {
-                    val elements = collected.map { Hc2Json.recordTree(it) }
-                    val bounds = actualBounds(elements, start, end)
-                    return TypeRead.Partial(elements, bounds.first, bounds.second)
+                if (emittedPages == 0) {
+                    val elements = lastPageElements
+                    if (!elements.isNullOrEmpty()) {
+                        val bounds = actualBounds(elements, start, end)
+                        return TypeRead.Partial(elements, bounds.first, bounds.second)
+                    }
                 }
                 return TypeRead.NoData("failed")
             }

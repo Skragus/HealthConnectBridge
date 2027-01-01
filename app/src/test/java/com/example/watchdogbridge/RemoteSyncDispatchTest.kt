@@ -28,7 +28,9 @@ import com.example.watchdogbridge.network.RemoteAck
 import com.example.watchdogbridge.network.RemoteSyncRequest
 import com.example.watchdogbridge.worker.HealthConnectDailyWorker
 import com.example.watchdogbridge.worker.WorkerUtil
+import com.google.gson.JsonElement
 import com.google.gson.JsonParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -66,20 +68,40 @@ class RemoteSyncDispatchTest {
 
     private class FakeBackend(
         private val granted: Set<String> = setOf("android.permission.health.READ_NUTRITION"),
+        private val readResults: Map<String, TypeRead> = emptyMap(),
+        private val failType: String? = null,
+        private val failure: Throwable? = null,
     ) : Hc2Backend {
         override val deviceId = "phone-1"
         override val epoch = "store-A"
         val reads = mutableListOf<Pair<Instant, Instant>>()
         override suspend fun grantedPermissions(): Set<String> = granted
-        override suspend fun readRecords(type: String, start: Instant, end: Instant): TypeRead {
+        override suspend fun readRecordsBounded(
+            type: String,
+            start: Instant,
+            end: Instant,
+            onPage: suspend (List<JsonElement>) -> Unit,
+        ): TypeRead {
             reads.add(start to end)
-            return TypeRead.Complete(emptyList())
+            if (type == failType && failure != null) throw failure
+            return readResults[type] ?: TypeRead.Complete(emptyList())
         }
         override suspend fun aggregateSteps(start: Instant, end: Instant): AggregateRead =
             AggregateRead.Value(0)
         override suspend fun changesToken(type: String): String? = null
         override suspend fun drainChanges(type: String, token: String): ChangesDrain =
             ChangesDrain(emptyList(), emptyList(), token, false)
+    }
+
+    private class ThrowingProgressStore(private val error: Throwable) : RemoteProgressStore {
+        private var loads = 0
+        override fun load(): RemoteProgress {
+            loads++
+            if (loads == 1) throw error
+            return RemoteProgress(null)
+        }
+        override fun save(progress: RemoteProgress) {}
+        override fun clear() {}
     }
 
     private class FakeTransport : Hc2Transport {
@@ -468,6 +490,177 @@ class RemoteSyncDispatchTest {
             assertFalse(outcome.has("read_start_date"))
             assertFalse(outcome.has("read_end_date"))
             assertFalse(outcome.has("windows"))
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun datedRequestWithUnreadableTypeAcksTerminalFailureNamingType() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        val database = AppDatabase.testInstance(context)
+        val progressStore = MemoryProgressStore()
+        val sleepRecord = JsonParser.parseString(
+            """{"metadata":{"id":"night-1","clientRecordVersion":1,"dataOrigin":{"packageName":"test.writer"}},"startTime":"2026-12-01T01:00:00Z","endTime":"2026-12-01T07:00:00Z"}"""
+        )
+        val backend = FakeBackend(
+            granted = setOf(
+                "android.permission.health.READ_NUTRITION",
+                "android.permission.health.READ_SLEEP",
+            ),
+            readResults = mapOf("SleepSessionRecord" to TypeRead.Complete(listOf(sleepRecord))),
+            failType = "NutritionRecord",
+            failure = OutOfMemoryError("oom"),
+        )
+        val transport = FakeTransport()
+        val ackBodies = mutableListOf<String>()
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = backend,
+                transportOverride = transport,
+                ackSender = { _, body -> ackBodies.add(body); RemoteAck.Accepted },
+            )
+        }
+        try {
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val start = todayUtc.minusDays(3)
+            val end = todayUtc.minusDays(1)
+            val request = RemoteSyncRequest(
+                id = "worker-unreadable-type",
+                claimToken = "tok-type",
+                lookback = "requested",
+                startDate = start.toString(),
+                endDate = end.toString(),
+                types = listOf("NutritionRecord", "SleepSessionRecord"),
+            )
+            val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(request))
+                .build()
+            val result = worker.doWork()
+            assertTrue(result is ListenableWorker.Result.Success)
+            assertEquals("both requested types must be processed", 2, backend.reads.size)
+            assertEquals("one terminal ack, not an endless re-claim", 1, ackBodies.size)
+            val body = JsonParser.parseString(ackBodies.single()).asJsonObject
+            assertEquals("tok-type", body.get("claim_token").asString)
+            assertEquals("partial", body.get("status").asString)
+            val outcome = body.getAsJsonObject("outcome")
+            assertEquals("failed_types=NutritionRecord:1", outcome.get("blocking_reason").asString)
+            val units = outcome.getAsJsonArray("units").map { it.asJsonObject }
+            assertTrue(units.any { it.get("type").asString == "SleepSessionRecord" && it.get("state").asString == "complete" })
+            assertTrue(units.any { it.get("type").asString == "NutritionRecord" && it.get("state").asString == "failed" })
+            assertNull("accepted terminal ack clears resume progress", progressStore.raw)
+            assertTrue(database.hc2Dao().allAcks().isEmpty())
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun workerCancellationPersistsTerminalRemoteAck() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        val database = AppDatabase.testInstance(context)
+        val progressStore = ThrowingProgressStore(CancellationException("worker cancelled"))
+        val ackBodies = mutableListOf<String>()
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = FakeBackend(),
+                transportOverride = FakeTransport(),
+                ackSender = { _, body -> ackBodies.add(body); RemoteAck.Accepted },
+            )
+        }
+        try {
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val request = RemoteSyncRequest(
+                id = "worker-cancelled-request",
+                claimToken = "tok-cancel",
+                lookback = "requested",
+                startDate = todayUtc.minusDays(2).toString(),
+                endDate = todayUtc.minusDays(1).toString(),
+                types = listOf("NutritionRecord"),
+            )
+            val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(request))
+                .build()
+            var thrown: Throwable? = null
+            try {
+                worker.doWork()
+            } catch (error: Throwable) {
+                thrown = error
+            }
+            assertTrue(thrown is CancellationException)
+            assertTrue("cancellation does not flush over the network mid-cancel", ackBodies.isEmpty())
+            val ack = database.hc2Dao().allAcks().single()
+            assertEquals("worker-cancelled-request", ack.requestId)
+            val body = JsonParser.parseString(ack.bodyJson).asJsonObject
+            assertEquals("tok-cancel", body.get("claim_token").asString)
+            assertEquals("failed", body.get("status").asString)
+            assertEquals(
+                "worker_cancelled",
+                body.getAsJsonObject("outcome").get("blocking_reason").asString,
+            )
+        } finally {
+            resetWorkerSeams()
+            database.close()
+        }
+    }
+
+    @Test
+    fun workerErrorPersistsTerminalRemoteAckWithoutRetryLoop() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        context.getSharedPreferences("watchdog_bridge_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        val prefs = PreferencesRepository(context)
+        prefs.setV2ApiKey("hc2-test-key")
+        val database = AppDatabase.testInstance(context)
+        val progressStore = ThrowingProgressStore(OutOfMemoryError("oom"))
+        val ackBodies = mutableListOf<String>()
+        HealthConnectDailyWorker.databaseProvider = { database }
+        HealthConnectDailyWorker.hc2RunnerFactory = { ctx, p, db ->
+            Hc2SyncRunner(
+                ctx, p, db, progressStore,
+                backendOverride = FakeBackend(),
+                transportOverride = FakeTransport(),
+                ackSender = { _, body -> ackBodies.add(body); RemoteAck.Accepted },
+            )
+        }
+        try {
+            val todayUtc = LocalDate.now(ZoneOffset.UTC)
+            val request = RemoteSyncRequest(
+                id = "worker-error-request",
+                claimToken = "tok-error",
+                lookback = "requested",
+                startDate = todayUtc.minusDays(2).toString(),
+                endDate = todayUtc.minusDays(1).toString(),
+                types = listOf("NutritionRecord"),
+            )
+            val worker = TestListenableWorkerBuilder<HealthConnectDailyWorker>(context)
+                .setInputData(WorkerUtil.remoteInput(request))
+                .build()
+            val result = worker.doWork()
+            assertTrue("an Error must not schedule a retry loop", result is ListenableWorker.Result.Failure)
+            assertEquals(1, ackBodies.size)
+            val body = JsonParser.parseString(ackBodies.single()).asJsonObject
+            assertEquals("failed", body.get("status").asString)
+            val outcome = body.getAsJsonObject("outcome")
+            assertEquals("worker_error:OutOfMemoryError", outcome.get("blocking_reason").asString)
+            assertTrue("accepted terminal ack leaves no pending ack", database.hc2Dao().allAcks().isEmpty())
         } finally {
             resetWorkerSeams()
             database.close()

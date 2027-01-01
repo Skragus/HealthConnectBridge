@@ -184,4 +184,68 @@ database or making a network call; the app status and sync button report the
 missing hc/2 credential. Existing shared preferences (`device_id`, preserved
 legacy-unused `api_key`, `lookback_days`, hc/2 keys) and Room
 `daily_sync_state`/hc/2 tables survive the upgrade.
-`./gradlew --no-daemon testProdDebugUnitTest` (67 tests at the 4.0.6 release).
+`./gradlew --no-daemon testProdDebugUnitTest` (67 tests at the 4.0.6 release;
+the repository actually had 69 at that commit).
+
+## 4.0.7 — long history syncs in bounded memory and per-type failure ack
+
+Version 4.0.7 (`versionCode 12`). In-place signed update of
+`com.example.watchdogbridge`, same signing key and no new Health Connect
+permission. No new dependencies, no GPS, no extra scheduled syncs.
+
+- **Why dense 31-day syncs died.** A dated remote request (2026-11-07..2026-12-19,
+  full, 13 types; request `812bab73`) is split into <=31-day windows, the first
+  31 days holding ~40,000+ Fitbit heart-rate records. Health Connect's 31-day
+  `readRecords` collected every record into one list, sorted it globally and
+  built a JSON tree per record; `sendPaged` then built every page body (up to
+  256 x 1,000 records) in heap before storing the first. WorkManager cancels a
+  `CoroutineWorker` at ~10 minutes; the worker rethrew `CancellationException`
+  without reporting, so no `/result` was posted, the Kernel lease (900 s)
+  expired and the same request was re-claimed 18 times. The worker also caught
+  `Exception` but not `Throwable`, so an `OutOfMemoryError` killed the process
+  with no report.
+- **Bounded streaming reads and page spooling.** `HealthConnectHc2Backend.readRecordsBounded`
+  streams at most one 1,000-record provider page at a time through the engine's
+  page sink. Each raw page is durably written to the new transient Room table
+  `hc2_read_spool` before the next provider page is read, and the page body is
+  built/persisted one spool page at a time into `hc2_pending_unit`; all page
+  units are still persisted before the first send and replayed verbatim, and
+  pending replay fetches one body at a time. Page bodies keep the same shape
+  (`scan`, `number`, `total`), the same page sizes, deterministic
+  `metadata.id` ordering inside each bounded page and the same window-digest
+  behaviour (pages are still digested by Kernel; small windows keep local
+  digest/confirm unchanged). The 31-day/40,000-record HeartRate window now
+  reads, stores and sends with at most one page of records and one page body
+  in heap at a time and finishes in well under the 10-minute worker budget.
+- **Per-type failure isolation and terminal ack.** A requested type whose read
+  fails (provider exception, exhausted quota, unsupported/security permission,
+  or a `Throwable` such as `OutOfMemoryError`) is reported failed while the
+  remaining requested types still complete. Its last-good digest is never
+  advanced, no zero/empty and no deletion records are emitted (C1). The result
+  ack is terminal and its `blocking_reason` names every failing type with its
+  failing-unit count: `failed_types=HeartRateRecord:1,...` (dated and
+  configured-lookback acks), so Kernel does not re-claim the request forever.
+- **Worker Throwable and cancellation handling.** `HealthConnectDailyWorker`
+  catches `Throwable` (rethrowing `CancellationException`). An Error persists a
+  terminal failure ack (`blocking_reason: worker_error:<SimpleName>`, flushed
+  when possible) and returns `Result.failure()` instead of dying silently or
+  retrying forever. A cancelled worker persists a durable terminal ack
+  (`worker_cancelled`) under `NonCancellable`; the next worker start flushes it
+  before any new claim. No Kernel progress/cancel API is added here: the
+  requester cancel route is ContextKernel change T-518, and a cancelled request
+  is simply not handed to the bridge again.
+- **Room 2 -> 3 additive migration.** Adds only `hc2_read_spool`; every
+  existing `hc2_pending_unit`, `hc2_window_state`, `hc2_change_token`,
+  `hc2_pending_ack` and `daily_sync_state` row survives with no destructive
+  fallback.
+- **Tests.** `./gradlew --no-daemon testProdDebugUnitTest` (75 tests at 4.0.7;
+  69 before, 6 added): a 31-day/40,000-record HeartRate stream proving bounded
+  pages, incremental spool persistence, one-at-a-time page bodies, 40 pages,
+  40 receipts and unchanged window digest; per-type failure isolation
+  (Throwable/NoData/permission-denied) with named `failed_types` reason; a
+  dated worker request with one unreadable type producing a terminal partial
+  ack; worker cancellation persisting a `worker_cancelled` ack; worker Error
+  producing a `worker_error` failure ack without retry; and a v2 -> v3 additive
+  Room migration keeping hc/2 rows. The separate raw-type recovery of the
+  7 Nov–19 Dec gap from the protected pre-purge backup and the phone-side crash
+  log/recheck remain owner/device steps (no device is attached to this build).

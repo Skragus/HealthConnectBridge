@@ -7,13 +7,17 @@ import androidx.work.WorkerParameters
 import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.SyncStatus
 import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
+import com.example.watchdogbridge.data.hc2.SyncReport
 import com.example.watchdogbridge.data.hc2.resolveRequestedTypes
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.network.RemoteDateRange
 import com.example.watchdogbridge.network.RemoteSyncInput
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -88,11 +92,13 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
         remote: RemoteSyncInput = RemoteSyncInput.fromMap(emptyMap()),
         datedRemote: Boolean = false,
     ): Result {
+        val types = resolveRequestedTypes(remote.types)
+        var runner: Hc2SyncRunner? = null
         return try {
-            val runner = hc2RunnerFactory(applicationContext, prefs, database)
-            runner.flushPendingAcks()
-            val types = resolveRequestedTypes(remote.types)
-            val outcome = runner.run(
+            val active = hc2RunnerFactory(applicationContext, prefs, database)
+            runner = active
+            active.flushPendingAcks()
+            val outcome = active.run(
                 startDate = start,
                 endDate = end,
                 zone = ZoneId.systemDefault(),
@@ -106,7 +112,7 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
             val remoteId = remote.requestId
             val claimToken = remote.claimToken
             if (remoteId != null && claimToken != null && Hc2SyncRunner.shouldReportRemote(outcome)) {
-                runner.reportRemote(remoteId, claimToken, merged, outcome.range)
+                active.reportRemote(remoteId, claimToken, merged, outcome.range)
             }
             Log.i(
                 "Hc2Sync",
@@ -123,10 +129,82 @@ class HealthConnectDailyWorker(context: Context, params: WorkerParameters) : Cor
                 else -> Result.success()
             }
         } catch (cancelled: CancellationException) {
+            // WorkManager cancelled the coroutine (e.g. 10-minute limit): persist a
+            // durable terminal ack so the claimed request is not left silently
+            // unacked and re-claimed forever; the next worker start flushes it.
+            val active = runner ?: try {
+                hc2RunnerFactory(applicationContext, prefs, database)
+            } catch (_: Throwable) {
+                null
+            }
+            if (active != null) {
+                withContext(NonCancellable) {
+                    try {
+                        persistTerminalAck(
+                            active, remote, datedRemote, start, end,
+                            reason = "worker_cancelled", flush = false,
+                        )
+                    } catch (secondary: Throwable) {
+                        Log.w("Hc2Sync", "hc/2 cancel ack failed error_type=${secondary.javaClass.simpleName}")
+                    }
+                }
+            }
             throw cancelled
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
+            // An Error such as OutOfMemoryError must produce a failure report/ack,
+            // not a silent process death or an endless re-claim loop.
             Log.w("Hc2Sync", "hc/2 sync failed error_type=${error.javaClass.simpleName}")
-            Result.retry()
+            try {
+                val active = runner ?: hc2RunnerFactory(applicationContext, prefs, database)
+                persistTerminalAck(
+                    active, remote, datedRemote, start, end,
+                    reason = "worker_error:${error.javaClass.simpleName}", flush = true,
+                )
+            } catch (secondary: Throwable) {
+                Log.w("Hc2Sync", "hc/2 failure ack error_type=${secondary.javaClass.simpleName}")
+            }
+            Result.failure()
+        }
+    }
+
+    private suspend fun persistTerminalAck(
+        runner: Hc2SyncRunner,
+        remote: RemoteSyncInput,
+        datedRemote: Boolean,
+        start: LocalDate,
+        end: LocalDate,
+        reason: String,
+        flush: Boolean,
+    ) {
+        val requestId = remote.requestId ?: return
+        val claimToken = remote.claimToken ?: return
+        val at = Instant.now()
+        val report = SyncReport(
+            startedAt = at,
+            completedAt = at,
+            units = emptyList(),
+            counts = sortedMapOf("units" to 0, "failed" to 0),
+            authRejected = false,
+            blockingReason = reason,
+            receipts = emptyList(),
+        )
+        val range = if (datedRemote) {
+            Hc2SyncRunner.RemoteRangeOutcome(
+                requestedStartDate = start.toString(),
+                requestedEndDate = end.toString(),
+                readStartDate = null,
+                readEndDate = null,
+                windows = emptyList(),
+                complete = false,
+                receipts = emptyList(),
+            )
+        } else {
+            null
+        }
+        if (flush) {
+            runner.reportRemote(requestId, claimToken, report, range)
+        } else {
+            runner.persistRemoteAck(requestId, claimToken, report, range)
         }
     }
 }

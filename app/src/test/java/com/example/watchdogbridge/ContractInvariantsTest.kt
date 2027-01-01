@@ -135,7 +135,11 @@ class ContractInvariantsTest {
         val database = repoFile("app/src/main/java/com/example/watchdogbridge/data/local/AppDatabase.kt")
         assertFalse(database.contains("fallbackToDestructiveMigration"))
         assertTrue(database.contains("MIGRATION_1_2"))
-        assertTrue("database builder must wire MIGRATION_1_2", database.contains(".addMigrations(MIGRATION_1_2)"))
+        assertTrue(database.contains("MIGRATION_2_3"))
+        assertTrue("database builder must wire additive migrations 1->2 and 2->3",
+            database.contains(".addMigrations(MIGRATION_1_2, MIGRATION_2_3)"))
+        assertTrue("v2->v3 must only add the bounded read spool table",
+            database.contains("hc2_read_spool"))
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/HealthConnectDailyWorker.kt")
         assertTrue(worker.contains("if (prefs.isHc2Configured())"))
         assertTrue(worker.contains("runHc2("))
