@@ -143,7 +143,8 @@ Accessibility access.
   resent; `503 device_activity_disabled`, `429`, `5xx`, `404`/`405` and network
   errors keep the spool with bounded retries — an exhausted batch is `stalled`,
   retries automatically after a 24-hour cooldown, and can be reset immediately
-  with **Retry Stalled Batches**; `401`/`403` stop the run without a retry loop.
+  with **Retry Stalled Batches** (which also enqueues an immediate one-time
+  run); `401`/`403` stop the run without a retry loop.
 - Room 4 → 5 is additive (`activity_spool`, `activity_window`,
   `activity_excluded_package`, `activity_suppressed_window`,
   `activity_state`). Status line and logs show

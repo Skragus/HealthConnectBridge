@@ -58,6 +58,8 @@ class ActivityCollectorTest {
         var eventsByWindow: (Long, Long) -> RawUsageRead? = { _, _ -> RawUsageRead(emptyList()) }
         var totals: List<RawAppTotal> = emptyList()
         var totalsError: Throwable? = null
+        /** Production failure shape: AndroidActivitySource returns null when the provider read fails. */
+        var totalsReturnNull = false
 
         override fun usageAccess(): UsageAccess {
             accessCalls++
@@ -75,9 +77,10 @@ class ActivityCollectorTest {
             return eventsByWindow(startMs, endMs)
         }
 
-        override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal> {
+        override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>? {
             readTotalsCalls++
             totalsError?.let { throw it }
+            if (totalsReturnNull) return null
             return totals
         }
     }
@@ -681,6 +684,8 @@ class ActivityCollectorTest {
                 RawUsageRead(emptyList())
             }
         }
+        // Both failure shapes: a thrown provider exception and the production
+        // AndroidActivitySource shape (null return when the aggregate read failed).
         env.source.totalsError = IllegalStateException("synthetic aggregate read failure")
 
         val run1 = runner(env).run(enabled = true)
@@ -693,10 +698,24 @@ class ActivityCollectorTest {
         assertEquals(0L, env.store.runtime().cursorMs)
         assertFalse(env.store.runtime().firstRunDone)
 
-        // Once aggregate reads succeed the same windows are re-read and the cursor can advance.
+        // Production shape: provider returns null (not an exception) -> same fail-closed result.
         env.source.totalsError = null
+        env.source.totalsReturnNull = true
         val run2 = runner(env).run(enabled = true)
-        assertEquals("ok", run2.status)
+        assertEquals("unavailable", run2.status)
+        assertEquals("no events are read when totals return null", 0, env.source.readEventsCalls)
+        val cov2 = coverage(env.transport.bodies.last())
+        assertEquals(124, cov2.size)
+        assertTrue("null totals mark every window unavailable/0", cov2.all { it.state == "unavailable" && it.count == 0 })
+        assertFalse("null totals never produce complete/0", cov2.any { it.state == "complete" })
+        assertEquals(0L, env.store.runtime().cursorMs)
+        assertFalse(env.store.runtime().firstRunDone)
+
+        // Once aggregate reads succeed (empty list = genuinely no usage is success), the same
+        // windows are re-read and the cursor advances.
+        env.source.totalsReturnNull = false
+        val run3 = runner(env).run(enabled = true)
+        assertEquals("ok", run3.status)
         assertEquals(lastCompleted, env.store.runtime().cursorMs)
         assertTrue(env.store.runtime().firstRunDone)
     }

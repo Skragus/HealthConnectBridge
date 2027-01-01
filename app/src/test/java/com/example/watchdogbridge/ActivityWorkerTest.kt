@@ -4,7 +4,11 @@ import android.app.Application
 import android.app.usage.UsageEvents
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
 import androidx.work.ListenableWorker
+import androidx.work.WorkManager
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.example.healthconnectbridge.BuildConfig
@@ -12,6 +16,7 @@ import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.activity.ActivityCollectRunner
 import com.example.watchdogbridge.data.activity.ActivityContract
 import com.example.watchdogbridge.data.activity.ActivityPostResult
+import com.example.watchdogbridge.data.activity.ActivityRecovery
 import com.example.watchdogbridge.data.activity.ActivitySource
 import com.example.watchdogbridge.data.activity.ActivityTransport
 import com.example.watchdogbridge.data.activity.RawAppTotal
@@ -28,12 +33,15 @@ import com.example.watchdogbridge.data.hc2.Hc2SyncRunner
 import com.example.watchdogbridge.data.hc2.Hc2Transport
 import com.example.watchdogbridge.data.hc2.SendResult
 import com.example.watchdogbridge.data.hc2.TypeRead
+import com.example.watchdogbridge.data.local.ActivitySpoolBatch
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.network.RemoteAck
 import com.example.watchdogbridge.network.RemoteSyncRequest
 import com.example.watchdogbridge.worker.ActivityCollectWorker
 import com.example.watchdogbridge.worker.HealthConnectDailyWorker
 import com.example.watchdogbridge.worker.WorkerUtil
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import kotlinx.coroutines.runBlocking
@@ -80,7 +88,7 @@ class ActivityWorkerTest {
             }
             return RawUsageRead(emptyList())
         }
-        override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal> = emptyList()
+        override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>? = emptyList()
         private val lastWindowStart =
             ActivityContract.floorSixHour(Instant.parse("2027-01-04T21:15:00Z").toEpochMilli()) -
                 ActivityContract.WINDOW_MS
@@ -314,5 +322,72 @@ class ActivityWorkerTest {
     fun activityTablesAndHealthTablesNeverShareNamesOrWorkers() {
         assertFalse(WorkerUtil.ACTIVITY_PERIODIC_NAME == WorkerUtil.PERIODIC_NAME)
         assertFalse(WorkerUtil.ACTIVITY_MANUAL_NAME == WorkerUtil.PERIODIC_NAME)
+    }
+
+    /** Keeps enqueued work unfinished so the immediate one-time run can be observed. */
+    private class HangingWorker(
+        appContext: Context,
+        params: WorkerParameters,
+    ) : ListenableWorker(appContext, params) {
+        override fun startWork(): ListenableFuture<Result> = SettableFuture.create()
+    }
+
+    @Test
+    fun retryStalledResetsBatchesAndEnqueuesImmediateOneTimeRun() = runBlocking {
+        val context = freshContext()
+        val config = Configuration.Builder()
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters,
+                ): ListenableWorker = HangingWorker(appContext, workerParameters)
+            })
+            .build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, config)
+        val database = AppDatabase.testInstance(context)
+        try {
+            val dao = database.activityDao()
+            val stalledBody = """{"format":"device.activity/1","batch_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}"""
+            dao.putBatch(
+                ActivitySpoolBatch(
+                    batchId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    runId = "run-stalled",
+                    chunkIndex = 0,
+                    chunkTotal = 1,
+                    bodyJson = stalledBody,
+                    bodyDigest = "digest",
+                    createdAt = 10,
+                    attempts = 5,
+                    lastError = "device_activity_disabled",
+                    state = "stalled",
+                    coveredEndMs = 100,
+                    nextAttemptAt = nowMs + ActivityCollectRunner.STALLED_RETRY_MS,
+                )
+            )
+            assertEquals(1, dao.stalledCount())
+
+            // Owner action (UI "Retry Stalled Batches"): reset stalled rows AND enqueue an
+            // immediate one-time run instead of waiting for the next six-hour periodic window.
+            assertTrue(ActivityRecovery.retryStalled(context, database))
+            assertEquals(0, dao.stalledCount())
+            assertEquals(1, dao.pendingCount())
+            val pending = dao.pendingBatches().single()
+            assertEquals(0, pending.attempts)
+            assertEquals(0L, pending.nextAttemptAt)
+            assertEquals("durable body kept without data loss", stalledBody, pending.bodyJson)
+
+            val manager = WorkManager.getInstance(context)
+            val immediate = manager.getWorkInfosForUniqueWork(WorkerUtil.ACTIVITY_MANUAL_NAME).get()
+                .filter { !it.state.isFinished }
+            assertEquals("immediate one-time activity run is enqueued", 1, immediate.size)
+            assertTrue(immediate.single().tags.contains("activity_collection_manual"))
+            // The periodic job is independent and untouched by the owner retry enqueue.
+            assertTrue(
+                manager.getWorkInfosForUniqueWork(WorkerUtil.PERIODIC_NAME).get().all { it.state.isFinished }
+            )
+        } finally {
+            database.close()
+        }
     }
 }

@@ -53,11 +53,18 @@ interface ActivitySource {
     /** True only when the device is unlocked and the user is unlocked since boot. */
     fun isDeviceUnlocked(): Boolean
 
-    /** Reads mapped-relevant raw events in [startMs, endMs); null means the provider read failed. */
+    /**
+     * Reads raw events in [startMs, endMs); null means the provider read failed.
+     */
     fun readEvents(startMs: Long, endMs: Long): RawUsageRead?
 
-    /** Completed (end <= nowMs) period aggregates overlapping [fromMs, nowMs]. */
-    fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>
+    /**
+     * Completed (end <= nowMs) period aggregates overlapping [fromMs, nowMs).
+     * Returns null when the provider aggregate read failed (exception, null query result or
+     * an out-of-range aggregate) — a genuinely empty result is an empty list, never null —
+     * so callers never mistake missing totals for zero usage.
+     */
+    fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>?
 }
 
 /** Strict UsageEvents event-type mapping; every other event type is ignored. */
@@ -150,19 +157,29 @@ class AndroidActivitySource(private val context: Context) : ActivitySource {
         }
     }
 
-    override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal> {
-        val manager = usage ?: return emptyList()
+    override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>? {
+        // A missing manager is an explicit provider failure, never an empty "no usage" result.
+        val manager = usage ?: return null
         val out = mutableListOf<RawAppTotal>()
         val zone = ZoneId.systemDefault()
         // Completed buckets only. The bucket list extends the weekly/monthly/yearly lookbacks
         // beyond the collection range to Android's real aggregate retention (daily ~7 days,
         // weekly ~4 weeks, monthly ~6 months, yearly ~2 years), bounded per period.
         for (bucket in TotalsBuckets.completed(nowMs, fromMs, zone)) {
-            collect(manager, bucket.interval, bucket.period, bucket.startMs, bucket.endMs, out)
+            // Any provider failure fails the whole aggregate read (null), so the collector marks
+            // the pending windows unavailable instead of declaring zero-usage complete/0.
+            if (!collect(manager, bucket.interval, bucket.period, bucket.startMs, bucket.endMs, out)) {
+                return null
+            }
         }
         return out
     }
 
+    /**
+     * Reads one completed bucket. Returns false on provider failure (exception, null result or
+     * an out-of-range aggregate) so the caller can fail closed; a genuinely empty stats list is
+     * success with no entries.
+     */
     private fun collect(
         manager: UsageStatsManager,
         interval: Int,
@@ -170,17 +187,17 @@ class AndroidActivitySource(private val context: Context) : ActivitySource {
         startMs: Long,
         endMs: Long,
         out: MutableList<RawAppTotal>,
-    ) {
+    ): Boolean {
         val span = endMs - startMs
         val stats = try {
             manager.queryUsageStats(interval, startMs, endMs)
         } catch (_: Exception) {
             null
-        } ?: return
+        } ?: return false
         for (item in stats) {
             val pkg = item.packageName ?: continue
             val ms = item.totalTimeInForeground
-            if (ms < 0 || ms > span) continue
+            if (ms < 0 || ms > span) return false
             if (ms == 0L) continue
             // Android's public UsageStats exposes foreground time only (no launch count);
             // `launches` stays omitted rather than invented.
@@ -195,6 +212,7 @@ class AndroidActivitySource(private val context: Context) : ActivitySource {
                 )
             )
         }
+        return true
     }
 
     companion object {

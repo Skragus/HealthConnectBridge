@@ -239,6 +239,16 @@ class ContractInvariantsTest {
         assertTrue("totals lookbacks cover Android aggregate retention beyond the collection range",
             source.contains("TotalsBuckets") && source.contains("WEEKLY_LOOKBACK_MS") &&
                 source.contains("MONTHLY_LOOKBACK_MS") && source.contains("YEARLY_LOOKBACK_MS"))
+        assertTrue("production aggregate read must return null on provider failure, never an empty list",
+            source.contains("override fun readTotals(fromMs: Long, nowMs: Long): List<RawAppTotal>?"))
+        assertTrue("a missing UsageStatsManager is an explicit aggregate read failure",
+            source.contains("val manager = usage ?: return null"))
+        assertTrue("any bucket failure must fail the whole aggregate read",
+            source.contains("if (!collect(") && source.contains("): Boolean") && source.contains("?: return false"))
+        assertTrue("an out-of-range aggregate fails closed instead of being skipped",
+            source.contains("if (ms < 0 || ms > span) return false"))
+        assertFalse("collect must not swallow a failed aggregate query into an empty skip",
+            source.contains("} ?: return\n") || source.contains("} ?: return\r\n"))
 
         val worker = repoFile("app/src/main/java/com/example/watchdogbridge/worker/ActivityCollectWorker.kt")
         assertTrue(worker.contains("if (!prefs.isActivityCollectionEnabled())"))
@@ -266,7 +276,10 @@ class ContractInvariantsTest {
         assertTrue(ui.contains("Settings.ACTION_USAGE_ACCESS_SETTINGS"))
         assertTrue(ui.contains("isActivityCollectionEnabled()"))
         assertTrue(ui.contains("normalizeApp("))
-        assertTrue("UI offers an explicit stalled-batch recovery action", ui.contains("Retry Stalled Batches") && ui.contains("resetStalled()"))
+        assertTrue("UI offers an explicit stalled-batch recovery action", ui.contains("Retry Stalled Batches") && ui.contains("ActivityRecovery.retryStalled("))
+        val recovery = repoFile("app/src/main/java/com/example/watchdogbridge/data/activity/ActivityRecovery.kt")
+        assertTrue("owner retry resets stalled rows and enqueues an immediate one-time run",
+            recovery.contains("dao.resetStalled()") && recovery.contains("WorkerUtil.enqueueActivityNow(context)"))
 
         val manifest = repoFile("app/src/main/AndroidManifest.xml")
         assertTrue("Android requires PACKAGE_USAGE_STATS for the app to be listed under Usage access and for AppOps GET_USAGE_STATS to return MODE_ALLOWED",

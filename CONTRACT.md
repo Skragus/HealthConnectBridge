@@ -172,8 +172,10 @@ transient bounded read spool `hc2_read_spool` keeping every existing hc/2 row,
 3 → 4 adds the opt-in export queue `hc2_export_queue` and the retained
 written-record index `hc2_exported_record` keeping every existing hc/2, spool
 and export row, and 4 → 5 adds the opt-in Android activity spool
-`activity_spool`, per-window state `activity_window`, exclusion list
-`activity_excluded_package` and cursor/first-run state `activity_state`
+`activity_spool` (including its `nextAttemptAt` stalled-batch cooldown
+column), per-window state `activity_window`, exclusion list
+`activity_excluded_package`, terminal-suppression fence
+`activity_suppressed_window` and cursor/first-run state `activity_state`
 keeping every existing hc/2, spool, export and legacy row. The activity
 credential (`api_key_activity`) is stored separately from `api_key_v2`, and
 the activity collection switch (`activity_enabled`, off by default) is
@@ -365,8 +367,10 @@ for completed buckets including the extended retention lookbacks (weekly
 ~4 weeks, monthly ~6 months, previous calendar year), bounded per period and
 never in progress. Locked, denied and expired periods are never reported as
 `complete`/0: permission missing is `denied` (count 0), locked/unreadable or a
-totals-read failure is `unavailable` (count 0), zero events with non-zero
-aggregate usage in any overlapping completed total bucket (daily, weekly,
+totals-read failure is `unavailable` (count 0; the production source returns
+null for a provider aggregate failure — exception, null result or
+out-of-range aggregate — distinct from a genuinely empty result), zero events
+with non-zero aggregate usage in any overlapping completed total bucket (daily, weekly,
 monthly or yearly) is `expired` (count 0), a truncated read is `partial`, and
 `complete`/0 requires a successful read with no usage. `denied`,
 `unavailable` and `partial` windows never advance the cursor; `complete` and
@@ -383,8 +387,9 @@ advancing the cursor; `503 device_activity_disabled`, `429`, `5xx`, `404`/`405`
 spool with bounded retries (5 attempts); an exhausted batch becomes `stalled`,
 which pauses collection while visible in Settings, retries automatically after
 a 24-hour cooldown with its attempts reset, and can be reset to pending
-immediately by the explicit owner UI action (`Retry Stalled Batches`) without
-data loss; `401`/`403` stop the run without a retry loop while keeping the
+immediately by the explicit owner UI action (`Retry Stalled Batches`), which
+also enqueues an immediate one-time run, without data loss; `401`/`403` stop
+the run without a retry loop while keeping the
 spool. A separate six-hour periodic worker (`ActivityCollect`, unique name,
 `UPDATE` policy so reboot/upgrade keeps one job, network + battery-not-low
 constraints, exponential backoff) owns collection and upload; it shares no
@@ -427,6 +432,7 @@ collection is off, enabled, failing or stalled.
 `ActivityWorkerTest.enabledWithoutDedicatedKeyStopsBeforeProviderOrNetworkAndHealthKeyStaysSeparate`,
 `ActivityWorkerTest.workerRunsCollectorAndStatusLineHasCountsOnlyNeverAppNames`,
 `ActivityWorkerTest.failingActivityWorkerLeavesHealthSyncAndRemoteAckUntouched`,
+`ActivityWorkerTest.retryStalledResetsBatchesAndEnqueuesImmediateOneTimeRun`,
 `ActivityMigrationTest.upgradesV4ToV5AdditivelyKeepingEveryExistingRow`,
 `ScheduleMigrationTest.activityScheduleIsSeparateSixHourUniqueJobAndKeepsOneAcrossRebootUpgrade`,
 `ContractInvariantsTest.activityCollectionIsOptInPrivacyFilteredAndIndependentOfHealthSync`.

@@ -107,8 +107,10 @@ floor)` through the last completed window (at most 126 windows per run).
   Android keeps daily aggregates only ~7 days while weekly (~4 weeks),
   monthly (~6 months) and yearly (~2 years) aggregates remain, so the expired
   check considers every overlapping completed total period, not daily only.
-  A totals read failure marks every pending window `unavailable` (count 0)
-  rather than risking `complete`/0.
+  A totals read failure (provider exception, null query result or an
+  out-of-range aggregate — the production source returns null, distinct from
+  a genuinely empty result) marks every pending window `unavailable`
+  (count 0) rather than risking `complete`/0.
 - **First run** looks back at most 31 days and preserves whatever native
   events Android still has; windows whose events were already pruned are
   reported `expired` (noting actual retention), and completed daily, weekly,
@@ -145,10 +147,11 @@ floor)` through the last completed window (at most 126 windows per run).
   24 hours ahead) and collection pauses with a visible status. A stalled
   batch retries automatically once the 24-hour cooldown has elapsed (attempts
   reset, same durable body), and the Settings **Retry Stalled Batches**
-  action moves every stalled batch back to pending immediately without data
-  loss, so the rollout-state 503/404 can never disable collection
-  permanently. `401`/`403` stop the run without a retry loop and keep the
-  spool; the next scheduled run tries once more.
+  action (`ActivityRecovery.retryStalled`) moves every stalled batch back to
+  pending, enqueues an immediate one-time run and schedules the periodic job
+  without data loss, so the rollout-state 503/404 can never disable
+  collection permanently. `401`/`403` stop the run without a retry loop and
+  keep the spool; the next scheduled run tries once more.
 
 ## Scheduling
 

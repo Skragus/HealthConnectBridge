@@ -27,6 +27,7 @@ import com.example.watchdogbridge.data.PreferencesRepository
 import com.example.watchdogbridge.data.SyncStatus
 import com.example.watchdogbridge.data.activity.ActivityContract
 import com.example.watchdogbridge.data.activity.ActivityPermissions
+import com.example.watchdogbridge.data.activity.ActivityRecovery
 import com.example.watchdogbridge.data.local.ActivityExcludedPackage
 import com.example.watchdogbridge.data.local.AppDatabase
 import com.example.watchdogbridge.ui.theme.WatchdogBridgeTheme
@@ -250,14 +251,15 @@ class MainActivity : ComponentActivity() {
                                 lifecycleScope.launch {
                                     val reset = withContext(Dispatchers.IO) {
                                         runCatching {
-                                            val dao = AppDatabase.getDatabase(applicationContext).activityDao()
-                                            dao.resetStalled()
-                                            dao.stalledCount()
+                                            ActivityRecovery.retryStalled(
+                                                applicationContext,
+                                                AppDatabase.getDatabase(applicationContext),
+                                            )
                                         }
                                     }
-                                    reset.onSuccess { remaining ->
-                                        if (remaining == 0) {
-                                            activityStatus = "Stalled batches queued for retry"
+                                    reset.onSuccess { ok ->
+                                        if (ok) {
+                                            activityStatus = "Stalled batches queued for immediate retry"
                                             WorkerUtil.scheduleActivityCollection(applicationContext)
                                         } else {
                                             activityStatus = "Could not reset stalled batches"
