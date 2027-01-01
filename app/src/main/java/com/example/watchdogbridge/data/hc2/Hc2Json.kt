@@ -13,6 +13,9 @@ import java.time.Instant
 
 /** hc/2 request builders. Every body is canonical JSON persisted before sending. */
 object Hc2Json {
+    /** Maximum Kernel receipt ids carried by an ack or persisted resume progress. */
+    const val MAX_RECEIPTS = 256
+
     val gson: Gson = GsonBuilder()
         .registerTypeAdapter(Instant::class.java, object : JsonSerializer<Instant> {
             override fun serialize(
@@ -178,7 +181,7 @@ object Hc2Json {
         val counts = JsonObject()
         report.counts.forEach { (key, value) -> counts.addProperty(key, value) }
         val receipts = JsonArray()
-        (receiptsOverride ?: report.receipts).distinct().take(256).forEach { receipts.add(it) }
+        (receiptsOverride ?: report.receipts).distinct().take(MAX_RECEIPTS).forEach { receipts.add(it) }
         return JsonObject().apply {
             addProperty("read_started_at", iso(report.startedAt))
             addProperty("read_completed_at", iso(report.completedAt))
